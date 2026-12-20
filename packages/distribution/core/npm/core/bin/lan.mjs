@@ -18,6 +18,8 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import process from 'node:process';
+// `lan package ui`（B8 TUI）：交互式终端按键事件（`readline.emitKeypressEvents`）。
+import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
@@ -218,19 +220,27 @@ function resolveCommandBinary(entry, cmdDir) {
 /**
  * 调度模式的帮助聚合。
  *
- * 契约（用户期望 §3）：**只有已安装命令子包才出现在命令清单里**；
- * 未安装的命令不出现在命令信息中，仅在末尾给一行「可按需安装」提示，
- * 具体清单由 `lan package list` 查询。
+ * 契约（用户期望 §3，2026-12-20 B8 更新）：**只有已安装命令子包才出现在命令清单里**，
+ * 但每行带「命令 · 版本 · 状态」（版本读已安装子包的 package.json）；
+ * 未安装子包不逐条列出，只在末尾给计数 + 指向 `lan package list`。
+ * 已禁用的子包也不出现在命令清单里，单独计数提示。
  */
 function printAggregatedHelp(known) {
   const states = loadPackageStates();
-  const installed = [];
+  const rows = [];
   let missingCount = 0;
+  let disabledCount = 0;
   for (const entry of known.commands) {
-    const present = resolveCommandPackageDir(entry.package) !== null;
-    // 未安装或已禁用的命令都不出现在命令清单里。
-    if (present && !isPackageDisabled(entry.command, states)) installed.push(entry);
-    else missingCount += 1;
+    const version = installedPackageVersion(entry.package);
+    if (version === null) {
+      missingCount += 1;
+      continue;
+    }
+    if (isPackageDisabled(entry.command, states)) {
+      disabledCount += 1;
+      continue;
+    }
+    rows.push({ entry, version });
   }
   console.log('Lania CLI v2 — 可用命令');
   console.log('');
@@ -238,28 +248,33 @@ function printAggregatedHelp(known) {
   const builtinRows = [
     {
       command: 'config',
+      version: '-',
       about: tr('Manage global CLI preferences', '管理全局 CLI 配置与项目 lan.config'),
     },
   ];
-  for (const entry of installed) {
+  for (const { entry, version } of rows) {
     const about = tr(entry.about ?? '', entry.aboutZh ?? entry.about ?? '');
-    console.log(`  ${entry.command.padEnd(10)} ${about}`.trimEnd());
+    console.log(`  ${entry.command.padEnd(10)} ${version.padEnd(9)} 已安装  ${about}`.trimEnd());
   }
   for (const row of builtinRows) {
-    console.log(`  ${row.command.padEnd(10)} ${row.about}`.trimEnd());
+    console.log(
+      `  ${row.command.padEnd(10)} ${row.version.padEnd(9)} 内建    ${row.about}`.trimEnd(),
+    );
   }
   console.log('');
-  if (installed.length > 0) {
-    console.log('');
-  } else {
+  if (rows.length === 0) {
     console.log('  （尚未安装任何命令子包）');
     console.log('');
   }
   console.log('用法：lan <命令> [参数]');
   console.log('查看单个命令帮助：lan <命令> --help');
-  console.log('管理命令子包：lan package list');
+  console.log('管理命令子包：lan package list（安装/更新/卸载/启用/禁用/UI）');
   if (missingCount > 0) {
-    console.log(`另有 ${missingCount} 个命令子包未安装，运行 lan package list 查看并按需安装。`);
+    console.log(
+      `另有 ${missingCount} 个命令子包未安装${disabledCount > 0 ? `、${disabledCount} 个已禁用` : ''}，运行 lan package list 查看并按需安装。`,
+    );
+  } else if (disabledCount > 0) {
+    console.log(`另有 ${disabledCount} 个命令子包已禁用，运行 lan package list 查看并启用。`);
   }
 }
 
@@ -563,14 +578,41 @@ const NESTED_ROUTES = {
 // ── 3) 命令子包管理（lan package）────────────────────────────────────
 //
 // 总包的角色是「管理命令子包」：命令能力全部由子包提供，
-// 未安装子包的命令不可用。本命令提供子包的增删改查：
-//   lan package list                列出全部子包及安装状态
-//   lan package install <cmd>       安装子包
-//   lan package uninstall <cmd>     卸载子包
-//   lan package update <cmd>        更新子包
-//   lan package enable/disable <cmd> 启用/禁用（写配置，不动 node_modules）
+// 未安装子包的命令不可用。本命令是子包增删改查的**唯一入口**：
+//   lan package list                         列出全部子包及安装状态
+//   lan package install <cmd...> | --all     安装一个或多个子包
+//   lan package uninstall <cmd...> | --all   卸载一个或多个子包
+//   lan package update <cmd...> | --all      更新一个或多个子包（显式版本 + 校验）
+//   lan package enable/disable <cmd...>      启用/禁用（写配置，不动 node_modules）
+//   lan package ui [--snapshot]              交互式 TUI 管理界面（按键安装/更新/卸载）
 //
 // 子包清单来自构建期静态表 known-commands.json（不扫描目录）。
+//
+// 作用域（B3）：总包管理面统一锚定到「总包安装目录」（`@lania-cli-v2/cli` 所在目录）；
+// 没有总包时（只装 core 的原子形态）锚定到 core 自身目录。`npm` 调用一律带
+// `--prefix <anchor>`，绝不改动用户项目目录的 package.json。（见 `packageRoot()`）
+
+/**
+ * 子包管理面的锚点目录（B3/B4）：总包目录优先，其次 core 自身目录。
+ *
+ * 注意用 `fs.realpathSync` 展开 junction/symlink：pnpm/工作区里 `node_modules/@lania-cli-v2/cli`
+ * 是指向总包实体目录的链接，若直接拿链接路径当 `--prefix`，npm 会在**链接目标**的
+ * node_modules 里安装（子包会被装进 `targets/pkgs` 之类的实体目录而不是用户看到的
+ * 总包目录，导致 launcher 解析结果与「已安装」判定不一致）。
+ */
+function packageRoot() {
+  try {
+    const resolved = path.dirname(require.resolve('@lania-cli-v2/cli/package.json'));
+    return fs.realpathSync(resolved);
+  } catch {
+    // 原子形态（只有 core，没有总包）：退到 core 包自身目录。
+  }
+  try {
+    return fs.realpathSync(corePackageDir);
+  } catch {
+    return corePackageDir;
+  }
+}
 
 /** 子包的启用/禁用状态文件（与 lania-package-config 的 per-pkg 存储一致）。 */
 function packageStatePath() {
@@ -603,16 +645,63 @@ function isPackageDisabled(command, states) {
   return states[command]?.disabled === true;
 }
 
-/** 在当前工作目录（或全局）执行 npm。 */
-function runNpm(args, cwd) {
-  const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-  const result = spawnSync(npm, args, {
-    cwd,
-    stdio: 'inherit',
+/**
+ * 读取某个已安装子包的版本（读它自己的 package.json）。
+ *
+ * 未安装 / 读不到时返回 null。B8：`lan --help`、`lan package list`、TUI 都用它。
+ */
+function installedPackageVersion(packageName) {
+  // 版本读取必须与「管理面锚点」一致：直接读锚点目录 node_modules 下的 package.json。
+  // 不能用 `resolveCommandPackageDir`（按候选顺序解析）：pnpm workspace 里
+  // `node_modules/@lania-cli-v2/cmd-env` 是指向实体目录的 junction，读到的是实体里的
+  // 版本（可能已被 npm install 覆盖）或 core/node_modules 里的旧版本，与「总包安装目录」
+  // 的实际状态不一致 —— update 的版本校验会读到旧值。
+  const dir = path.join(packageRoot(), 'node_modules', ...packageName.split('/'));
+  try {
+    const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
+    return typeof manifest.version === 'string' ? manifest.version : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 一次子包管理动作的结果：`{ command, package, ok, message }`。 */
+function packageOpResult(entry, ok, message) {
+  return { command: entry.command, package: entry.package, ok, message };
+}
+
+/** 执行一次 npm，返回 `{ status, signal, error, stdout, stderr }`（保留真实退出码）。 */
+function runNpm(args, options = {}) {
+  // Windows 上 npm 是 .cmd 批处理，`spawnSync('npm.cmd', ...)` 在 shell:false 下
+  // 会因「找不到可执行文件」直接 EINVAL/ENOENT，所以仍经 cmd 启动，但只传 argv 数组。
+  // `--prefix` 由调用方放进 args（`npmPackageArgs`）；同时把 cwd 也设成同一个锚点目录
+  // （`npm --prefix` 的语义就是「在指定目录运行」，cwd 兜底避免某些 npm 版本忽略 argv 位置）。
+  const result = spawnSync('npm', args, {
+    cwd: options.cwd,
+    stdio: options.stdio ?? 'pipe',
     shell: process.platform === 'win32',
-    env: { ...process.env, npm_config_yes: 'true' },
+    env: { ...process.env, npm_config_yes: 'true', npm_config_prefix: options.prefix },
+    encoding: 'utf8',
   });
-  return result.status ?? 1;
+  return {
+    status: result.status,
+    signal: result.signal,
+    error: result.error,
+    stdout: result.stdout ?? '',
+    stderr: result.stderr ?? '',
+  };
+}
+
+/**
+ * 为一次子包操作准备 npm 调用参数与作用域（B3/B4）。
+ *
+ * - `--prefix <anchor>`：安装/卸载/查询都落在总包锚点目录（总包形态）或 core 目录
+ *   （原子形态），**绝不**碰用户项目的 package.json。
+ * - `--no-audit --no-fund`：管理面不需要审计/募捐输出。
+ */
+function npmPackageArgs(args) {
+  const anchor = packageRoot();
+  return ['--prefix', anchor, ...args, '--no-audit', '--no-fund'];
 }
 
 /** 找到命令子包条目；未找到时给出可安装清单提示并退出。 */
@@ -627,10 +716,145 @@ function requireCommandEntry(known, command) {
   return entry;
 }
 
+/** 解析 `<cmd...>` 与 `--all` 两种选择器，返回选中的条目数组。 */
+function selectCommandEntries(known, rest, usage) {
+  const all = rest.includes('--all');
+  const named = rest.filter((item) => !item.startsWith('-'));
+  if (all && named.length > 0) {
+    console.error('--all 不能与具体子包名同时使用。');
+    process.exit(1);
+  }
+  if (all) return [...known.commands];
+  if (named.length === 0) {
+    console.error(`用法：${usage}`);
+    process.exit(1);
+  }
+  const seen = new Set();
+  const entries = [];
+  for (const command of named) {
+    const entry = requireCommandEntry(known, command);
+    if (seen.has(entry.command)) continue;
+    seen.add(entry.command);
+    entries.push(entry);
+  }
+  return entries;
+}
+
+/**
+ * 查询 registry 上某个包的最新版本（`npm view <pkg> version --json`）。
+ *
+ * 失败（网络、404、超时）返回 `{ ok: false, reason }`，由调用方汇总为失败项。
+ */
+function npmViewLatestVersion(packageName) {
+  const result = runNpm(['view', packageName, 'version', '--json', '--prefix', packageRoot()], {
+    stdio: 'pipe',
+    prefix: packageRoot(),
+    cwd: packageRoot(),
+  });
+  if (result.error || result.status !== 0) {
+    return {
+      ok: false,
+      reason: (result.error?.message ?? `npm view exit ${result.status}`).trim(),
+    };
+  }
+  const raw = String(result.stdout ?? '').trim();
+  if (!raw) return { ok: false, reason: 'empty version response' };
+  let latest;
+  try {
+    const parsed = JSON.parse(raw);
+    latest = Array.isArray(parsed) ? parsed[parsed.length - 1] : parsed;
+  } catch {
+    latest = raw.split(/\s+/).pop();
+  }
+  return typeof latest === 'string' && latest.trim()
+    ? { ok: true, version: latest.trim() }
+    : { ok: false, reason: 'unparseable version response' };
+}
+
+/** 执行一个子包操作并收集结果（失败不中断其余目标，B8）。 */
+function runPackageOperation(known, entry, action, options = {}) {
+  const before = installedPackageVersion(entry.package);
+  if (action === 'install') {
+    const result = runNpm(npmPackageArgs(['install', entry.package]), {
+      stdio: 'inherit',
+      prefix: packageRoot(),
+      cwd: packageRoot(),
+    });
+    if (result.error || result.status !== 0) {
+      return packageOpResult(entry, false, npmFailureMessage('install', result));
+    }
+    const after = installedPackageVersion(entry.package);
+    if (after === null) {
+      return packageOpResult(entry, false, `安装后仍未找到 ${entry.package}（期望 0.0.3）`);
+    }
+    const states = loadPackageStates();
+    if (states[entry.command]) {
+      delete states[entry.command].disabled;
+      savePackageStates(states);
+    }
+    return packageOpResult(entry, true, `${before ?? '未安装'} -> ${after}`);
+  }
+  if (action === 'uninstall') {
+    const result = runNpm(npmPackageArgs(['uninstall', entry.package]), {
+      stdio: 'inherit',
+      prefix: packageRoot(),
+      cwd: packageRoot(),
+    });
+    if (result.error || result.status !== 0) {
+      return packageOpResult(entry, false, npmFailureMessage('uninstall', result));
+    }
+    const states = loadPackageStates();
+    delete states[entry.command];
+    savePackageStates(states);
+    return packageOpResult(entry, true, '已卸载');
+  }
+  if (action === 'update') {
+    const latest = options.latest ?? npmViewLatestVersion(entry.package);
+    if (!latest.ok) return packageOpResult(entry, false, `npm view 失败：${latest.reason}`);
+    if (before === latest.version) {
+      return packageOpResult(entry, true, `已是最新版本 ${latest.version}`);
+    }
+    const spec = `${entry.package}@${latest.version}`;
+    const result = runNpm(npmPackageArgs(['install', spec]), {
+      stdio: 'inherit',
+      prefix: packageRoot(),
+      cwd: packageRoot(),
+    });
+    if (result.error || result.status !== 0) {
+      return packageOpResult(entry, false, npmFailureMessage('install', result));
+    }
+    const after = installedPackageVersion(entry.package);
+    if (after === null) {
+      return packageOpResult(
+        entry,
+        false,
+        `安装后仍未找到 ${entry.package}（期望 ${latest.version}）`,
+      );
+    }
+    if (after !== latest.version) {
+      return packageOpResult(entry, false, `版本校验失败：期望 ${latest.version}，实际 ${after}`);
+    }
+    return packageOpResult(entry, true, `${before ?? '未安装'} -> ${after}`);
+  }
+  return packageOpResult(entry, false, `未知操作 ${action}`);
+}
+
+/** npm 失败的简短原因（error / 退出码 / stderr 最后一行），供汇总清单使用。 */
+function npmFailureMessage(verb, result) {
+  if (result.error) return result.error.message;
+  const tail = String(result.stderr ?? '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .slice(-1)[0];
+  return `npm ${verb} 退出码 ${result.status}${tail ? `（${tail}）` : ''}`;
+}
+
 function printPackageList(known) {
   const states = loadPackageStates();
   const rows = known.commands.map((entry) => {
-    const installed = resolveCommandPackageDir(entry.package) !== null;
+    const version = installedPackageVersion(entry.package);
+    const installed = version !== null; // 同时提供版本号，供列表/TUI/help 复用
     const disabled = isPackageDisabled(entry.command, states);
     let status;
     if (!installed) status = '未安装';
@@ -639,6 +863,7 @@ function printPackageList(known) {
     return {
       command: entry.command,
       package: entry.package,
+      version,
       status,
       about: tr(entry.about ?? '', entry.aboutZh ?? entry.about ?? ''),
     };
@@ -646,7 +871,10 @@ function printPackageList(known) {
   console.log('命令子包：');
   console.log('');
   for (const row of rows) {
-    console.log(`  ${row.command.padEnd(10)} ${row.status.padEnd(8)} ${row.package}`);
+    const version = row.version ?? '-';
+    console.log(
+      `  ${row.command.padEnd(10)} ${row.status.padEnd(8)} ${version.padEnd(10)} ${row.package}`,
+    );
     if (row.about) console.log(`  ${' '.repeat(10)} ${row.about}`);
   }
   console.log('');
@@ -991,12 +1219,16 @@ function packageCommand(known, args) {
     console.log('lan package — 管理命令子包');
     console.log('');
     console.log('用法：');
-    console.log('  lan package list                 列出全部子包及安装状态');
-    console.log('  lan package install <cmd>        安装子包');
-    console.log('  lan package uninstall <cmd>      卸载子包');
-    console.log('  lan package update <cmd>         更新子包');
-    console.log('  lan package enable <cmd>         启用子包');
-    console.log('  lan package disable <cmd>        禁用子包（不卸载）');
+    console.log('  lan package list                         列出全部子包及安装状态');
+    console.log('  lan package install <cmd...> | --all     安装一个或多个子包');
+    console.log('  lan package uninstall <cmd...> | --all   卸载一个或多个子包');
+    console.log('  lan package update <cmd...> | --all      更新一个或多个子包（显式版本并校验）');
+    console.log('  lan package enable <cmd...>              启用子包');
+    console.log('  lan package disable <cmd...>             禁用子包（不卸载）');
+    console.log('  lan package ui [--snapshot]              TUI 管理界面（按键安装/更新/卸载）');
+    console.log('');
+    console.log(`管理面锚点：${packageRoot()}`);
+    console.log('子包管理只有 lan package 一个入口；子包自身不提供包管理子命令。');
     return;
   }
 
@@ -1007,80 +1239,250 @@ function packageCommand(known, args) {
       return;
 
     case 'install':
-    case 'add': {
-      const command = rest.find((item) => !item.startsWith('-'));
-      if (!command) {
-        console.error('用法：lan package install <cmd>');
-        process.exit(1);
-      }
-      const entry = requireCommandEntry(known, command);
-      console.log(`[lan package] 安装 ${entry.package} …`);
-      const code = runNpm(['install', entry.package]);
-      if (code !== 0) process.exit(code);
-      // 安装即视为启用：清掉 disabled 标记。
-      const states = loadPackageStates();
-      if (states[command]) {
-        delete states[command].disabled;
-        savePackageStates(states);
-      }
-      console.log(`[lan package] ${entry.package} 安装完成。`);
+    case 'add':
+      runPackageCommand(known, 'install', rest, 'lan package install <cmd...> | --all');
       return;
-    }
 
     case 'uninstall':
     case 'remove':
-    case 'rm': {
-      const command = rest.find((item) => !item.startsWith('-'));
-      if (!command) {
-        console.error('用法：lan package uninstall <cmd>');
-        process.exit(1);
-      }
-      const entry = requireCommandEntry(known, command);
-      console.log(`[lan package] 卸载 ${entry.package} …`);
-      const code = runNpm(['uninstall', entry.package]);
-      if (code !== 0) process.exit(code);
-      const states = loadPackageStates();
-      delete states[command];
-      savePackageStates(states);
-      console.log(`[lan package] ${entry.package} 已卸载。`);
+    case 'rm':
+      runPackageCommand(known, 'uninstall', rest, 'lan package uninstall <cmd...> | --all');
       return;
-    }
 
     case 'update':
-    case 'upgrade': {
-      const command = rest.find((item) => !item.startsWith('-'));
-      if (!command) {
-        console.error('用法：lan package update <cmd>');
-        process.exit(1);
-      }
-      const entry = requireCommandEntry(known, command);
-      console.log(`[lan package] 更新 ${entry.package} …`);
-      const code = runNpm(['update', entry.package]);
-      if (code !== 0) process.exit(code);
-      console.log(`[lan package] ${entry.package} 已更新。`);
+    case 'upgrade':
+      runPackageCommand(known, 'update', rest, 'lan package update <cmd...> | --all');
       return;
-    }
 
     case 'enable':
     case 'disable': {
-      const command = rest.find((item) => !item.startsWith('-'));
-      if (!command) {
-        console.error(`用法：lan package ${subcommand} <cmd>`);
-        process.exit(1);
-      }
-      requireCommandEntry(known, command);
+      const entries = selectCommandEntries(known, rest, `lan package ${subcommand} <cmd...>`);
       const states = loadPackageStates();
-      states[command] = { ...(states[command] ?? {}), disabled: subcommand === 'disable' };
+      for (const entry of entries) {
+        states[entry.command] = {
+          ...(states[entry.command] ?? {}),
+          disabled: subcommand === 'disable',
+        };
+      }
       savePackageStates(states);
-      console.log(`[lan package] ${command} 已${subcommand === 'disable' ? '禁用' : '启用'}。`);
+      console.log(
+        `[lan package] ${entries.map((entry) => entry.command).join(', ')} 已${subcommand === 'disable' ? '禁用' : '启用'}。`,
+      );
+      return;
+    }
+
+    case 'ui': {
+      runPackageTmux(known, rest);
       return;
     }
 
     default:
       console.error(`未知子命令 "lan package ${subcommand}"。`);
-      console.error('用法：lan package list | install | uninstall | update | enable | disable');
+      console.error(
+        '用法：lan package list | install | uninstall | update | enable | disable | ui',
+      );
       process.exit(1);
   }
+}
+
+/**
+ * 执行一个子包管理操作（install/uninstall/update）：
+ * - 支持 `<cmd...>` 多目标与 `--all`（known-commands.json 的 7 个命令子包）；
+ * - 单个失败不中断，末尾汇总失败清单；任一失败则整体退出码非 0。
+ */
+function runPackageCommand(known, action, rest, usage) {
+  const entries = selectCommandEntries(known, rest, usage);
+  const labels = { install: '安装', uninstall: '卸载', update: '更新' };
+  const results = [];
+  for (const entry of entries) {
+    console.log(`[lan package] ${labels[action]} ${entry.package} …`);
+    const result = runPackageOperation(known, entry, action);
+    results.push(result);
+    if (result.ok) {
+      console.log(`[lan package] ${entry.package} ${labels[action]}完成（${result.message}）。`);
+    } else {
+      console.error(`[lan package] ${entry.package} ${labels[action]}失败：${result.message}`);
+    }
+  }
+  const failed = results.filter((item) => !item.ok);
+  console.log('');
+  console.log(
+    `[lan package] 完成：${results.length - failed.length} 成功，${failed.length} 失败（操作：${labels[action]}）。`,
+  );
+  if (failed.length > 0) {
+    console.error('失败清单：');
+    for (const item of failed) {
+      console.error(`  - ${item.command} (${item.package}): ${item.message}`);
+    }
+    process.exit(1);
+  }
+}
+
+/**
+ * `lan package ui`：交互式 TUI（纯 Node，无原生依赖）。
+ *
+ * 列表展示 7 个子包 + 版本 + 状态（已安装/未安装/已禁用）；按键：
+ *   i 安装   u 更新   x 卸载   Enter 执行确认   q/Esc 退出   方向键/数字选中
+ * 每次执行动作前都要确认（Enter 执行 / 其它键取消），确认后调用与之相同的
+ * `runPackageOperation`（作用域一致：总包锚点目录）。
+ *
+ * `--snapshot`：输出一帧无交互文本（对齐 `lan env ui --snapshot` / `lan pi --snapshot`），
+ * 用于 CI/非 TTY 环境验证布局（不含颜色；可加 `--cols N`）。
+ */
+function runPackageTmux(known, rest) {
+  const snapshot = rest.includes('--snapshot');
+  const state = packageUiState(known);
+  if (snapshot) {
+    console.log(renderPackageUiSnapshot(known, state, { selected: 0 }));
+    return;
+  }
+  if (!process.stdin.isTTY || !process.stdout.isTTY) {
+    console.error(
+      'lan package ui 需要交互式终端（TTY）。在 CI/非交互环境请使用 lan package ui --snapshot 或 lan package list。',
+    );
+    process.exit(1);
+  }
+  runPackageUiInteractive(known);
+}
+
+/** TUI 的数据快照：7 个子包 + 版本 + 状态。 */
+function packageUiState(known) {
+  const states = loadPackageStates();
+  return known.commands.map((entry) => {
+    const version = installedPackageVersion(entry.package);
+    const installed = version !== null;
+    const disabled = isPackageDisabled(entry.command, states);
+    return {
+      command: entry.command,
+      package: entry.package,
+      version,
+      installed,
+      disabled,
+      status: !installed ? '未安装' : disabled ? '已禁用' : '已安装',
+      about: tr(entry.about ?? '', entry.aboutZh ?? entry.about ?? ''),
+    };
+  });
+}
+
+/** 无交互帧：固定宽度文本，便于断言。 */
+function renderPackageUiSnapshot(known, rows, options = {}) {
+  const selected = options.selected ?? 0;
+  const width = 88;
+  const line = (text, fill = ' ') => `│ ${String(text).padEnd(width - 3)}${fill}│`;
+  const rule = (left, right) => `${left}${'─'.repeat(width - 2)}${right}`;
+  const out = [];
+  out.push(rule('╭', '╮'));
+  out.push(line('lan package — 命令子包管理'));
+  out.push(line(`锚点：${packageRoot()}`));
+  out.push(rule('├', '┤'));
+  out.push(line('    #  命令        状态        版本       包'));
+  rows.forEach((row, index) => {
+    const marker = index === selected ? '❯' : ' ';
+    out.push(
+      line(
+        `${marker} ${String(index + 1).padStart(2)}  ${row.command.padEnd(10)}  ${row.status.padEnd(10)} ${(row.version ?? '-').padEnd(8)} ${row.package}`,
+      ),
+    );
+  });
+  out.push(rule('├', '┤'));
+  out.push(line('  i 安装   u 更新   x 卸载   Enter 确认   q 退出'));
+  const installedCount = rows.filter((row) => row.installed).length;
+  out.push(line(`  共 ${rows.length} 个子包，已安装 ${installedCount} 个`));
+  out.push(rule('╰', '╯'));
+  return out.join('\n');
+}
+
+/** 交互式事件循环：读取按键、移动光标、确认后执行。 */
+function runPackageUiInteractive(known) {
+  readline.emitKeypressEvents(process.stdin);
+  process.stdin.setRawMode(true);
+  process.stdin.resume();
+  const rows = packageUiState(known);
+  let selected = 0;
+  let pending = null; // { command, action }
+
+  const draw = () => {
+    const frame = renderPackageUiSnapshot(known, rows, { selected });
+    process.stdout.write(`\u001b[2J\u001b[H${frame}\n`);
+    if (pending) {
+      process.stdout.write(
+        `\n确认 ${pending.action === 'install' ? '安装' : pending.action === 'update' ? '更新' : '卸载'} ${pending.command}？按 Enter 执行，Esc 取消\n`,
+      );
+    } else {
+      process.stdout.write('\n');
+    }
+  };
+
+  const finish = (code = 0) => {
+    try {
+      process.stdin.setRawMode(false);
+    } catch {
+      // 非 TTY 退化：忽略。
+    }
+    process.stdin.pause();
+    process.stdout.write('\u001b[?25h');
+    process.exit(code);
+  };
+
+  const executePending = () => {
+    const entry = requireCommandEntry(known, pending.command);
+    const action = pending.action;
+    pending = null;
+    const result = runPackageOperation(known, entry, action);
+    const label = action === 'install' ? '安装' : action === 'update' ? '更新' : '卸载';
+    process.stdout.write(
+      `\n${result.ok ? '✓' : '✗'} ${result.command} ${label}${result.ok ? '完成' : '失败'}：${result.message}\n`,
+    );
+    const fresh = packageUiState(known);
+    rows.length = 0;
+    rows.push(...fresh);
+    const index = rows.findIndex((row) => row.command === result.command);
+    if (index >= 0) selected = index;
+    draw();
+  };
+
+  process.stdin.on('keypress', (str, key) => {
+    if (pending) {
+      if (key?.name === 'return' || key?.name === 'enter') {
+        executePending();
+      } else if (key?.name === 'escape') {
+        pending = null;
+        draw();
+      }
+      return;
+    }
+    if (key?.name === 'q' || key?.name === 'escape' || (key?.ctrl && key?.name === 'c')) {
+      finish(0);
+      return;
+    }
+    if (key?.name === 'up' || key?.name === 'k') {
+      selected = (selected + rows.length - 1) % rows.length;
+      draw();
+      return;
+    }
+    if (key?.name === 'down' || key?.name === 'j') {
+      selected = (selected + 1) % rows.length;
+      draw();
+      return;
+    }
+    if (str >= '1' && str <= '9') {
+      const index = Number(str) - 1;
+      if (index < rows.length) {
+        selected = index;
+        draw();
+      }
+      return;
+    }
+    if (str === 'i' || str === 'u' || str === 'x') {
+      pending = {
+        command: rows[selected].command,
+        action: str === 'i' ? 'install' : str === 'u' ? 'update' : 'uninstall',
+      };
+      draw();
+    }
+  });
+
+  draw();
 }
 
 // ── 主入口 ────────────────────────────────────────────────────────────
