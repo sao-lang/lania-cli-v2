@@ -1,4 +1,4 @@
-# Change: 5860885b / 2026-11-23 / draft
+# Change: 5860885b / 2026-11-23 / confirmed
 
 ## Why
 
@@ -43,7 +43,7 @@
 ## Acceptance
 
 - AC-1 cargo test 全绿 + check-bridge-protocol 退出 0
-- AC-2 removal_check 对废弃符号零残留
+- AC-2 removal_check 对废弃符号零残留（2026-12-20 口径修订：**语言 bridge 1:1 登记已清零**，见下）
 - AC-3 call_bridge 源码无回落分支
 - AC-4 stdio_endpoints 跨语言测试覆盖 5 语言端点 announce + request/response + 事件流
 - AC-5 dev/build/lint e2e 通过，进度/日志可见、watch shutdown 正常
@@ -51,6 +51,50 @@
 - AC-7 review_gate Blocker=0 + commitment_ledger check --strict rc=0
 - AC-8 所有 Affected 设计文档同步或显式声明无影响
 
+### AC-2 口径（2026-12-20，A4 拍板：**清零**，不是"承认保留为标记"）
+
+本仓选择「真正清零」废弃符号，而不是改口径承认保留。逐项处置：
+
+- **已清零（代码中零引用）**：
+  - `register_python_bridge` / `register_go_bridge` / `register_dart_bridge` / `register_rust_bridge`
+    / `register_runtime_bridge` / `bridge(kind)` / `has_runtime_bridge`（`lania-host`，
+    2026-12-20 删除；`bridge_setup.rs` 不再登记任何 1:1 语言桥）
+  - `runtime/bridges.rs`（1:1 语言 bridge 注册表，整文件删除；`RuntimeKind` 迁至
+    `runtime/runtime_kind.rs`）
+  - `raise_bridge_error` / `BridgeDispatchResult`（`execution/bridge_helpers/requests.rs`，
+    Hub 路径恒空，删除）
+  - `active: Option<BridgeActiveCall>` 的 1:1 长任务分支（`long_running.rs`，删除）
+  - `NodeBridgeClient` 的 1:1 调用：宿主侧改为 `request_factory_only()`（只做
+    `RequestFactory` 请求构造 + host RPC handler，`prefer_process_transport: false`，
+    误调也只拿 mock 回执）；`config.loadLan` / `commands.resolveDynamic` /
+    `hooks.invoke` / `hooks.invokeInline` 四个漏网调用点改为经 Hub provider
+  - 1:1 `DispatchResult` 相关测试断言（`bridge_setup.rs` 改为「只装配 Hub provider」）
+- **保留为 Hub 端点启动开关 / 协议分派标记（非 1:1 调用语义）**：
+  - `LANIA_BRIDGE_MODE`（`hub` 值 → `stdio.ts:29` 转 `runHubEndpoint()`）：
+    `lania-node-bridge/client.rs`（`hub_mode_command`）与
+    `lania-bridge-host/lib.rs`（`attach_go/attach_dart/attach_rust_hub`）在 spawn 各语言
+    Hub 端点时注入；**这是启动 Hub 端点的必要协议标记，不可删**（删掉则端点跑 1:1 协议、
+    Hub 路由不到）。代码注释已按此口径更新（`stdio.ts` / `envelope.ts` / `hub-stdio.ts`）。
+  - `runStdioBridge`：`packages/**` 中零引用（`git grep runStdioBridge -- packages/` 为空）。
+  - `dispatch_bridge_request`：`packages/**` 零引用（仅 `.conductor/` 历史记录提及）。
+
 ## Open
 
-- U-1 go/dart 真机验证环境缺 staticcheck/flutter，是否阻塞收尾需用户拍板；降级=生成物契约测试覆盖 + 登记环境阻断。未确认前不得标 confirmed。
+- U-1（**2026-12-20 已确认：环境阻断登记，降级覆盖成立，不阻塞收尾；用户拍板**）：go/dart 真机验证环境缺
+  `staticcheck` / `flutter`。
+  - 哪条测试覆盖：`lania-bridge-host` 集成测试 `stdio_endpoints::go_and_dart_endpoints_announce`
+    已存在但被 `#[ignore = "requires local Go and Dart SDKs"]` 标注（`cargo test -p
+lania-bridge-host -- --ignored` 才跑；需要本机 Go/Dart SDK）。该测试在
+    `cargo test -p lania-bridge-host` 默认输出里是 `1 ignored`，**不是通过**。
+  - 哪条缺环境：本机（Windows 评测环境）无 `flutter`/`staticcheck` 可用；无法真机跑
+    Dart/Go 端点 announce。降级=生成物契约测试覆盖（`stdio_endpoints::staged_assets_contain_all_bindings_and_adaptors`
+    验证生成物与 adaptor 落盘齐全；`python_endpoint_answers_request_and_acks_events` /
+    `node_endpoint_answers_request_and_acks_events` / `two_language_endpoints_fan_out_and_share_one_capability`
+    覆盖 5 语言共用的 announce/response/event 语义）+ 登记环境阻断（A5）。
+  - 谁的事实：环境缺失是评测机事实（非代码问题）；用户 2026-12-20 已拍板：降级覆盖
+    （生成物契约测试）成立，U-1 不阻塞收尾，本契约头部已标 `confirmed`。
+  - 复现证据（2026-12-20）：`cargo test -p lania-bridge-host` → `17 passed; 0 failed;
+1 ignored`（ignore 即上面那条）；`where staticcheck` / `where flutter` 在本机
+    「Could not find files」；`where dart` = `D:\runtimes\dart\bin\dart.exe`、
+    `where go` = `D:\runtimes\go\bin\go.exe` 可用（但 Go 端点的 `staticcheck` 驱动
+    与 Dart 的 `flutter` 驱动缺失，测试仍有部分依赖无法真机跑）。

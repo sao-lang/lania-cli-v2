@@ -144,3 +144,30 @@ always-auth=true
 6. 如需灾备，再加 `rollback_on_failure=true`
 
 这样可以把“可发布”、“能重试”、“有回滚计划”、“有 CI 演练”四件事闭环起来。
+
+## 6. npm 发布顺序（2026-12-20，B7 核对结论）
+
+**问题**：npm 上 `@lania-cli-v2/cli` 最新 `0.0.3` 可见，但 `@lania-cli-v2/core` 与
+`@lania-cli-v2/cmd-*` 查询返回 404 —— 而 `cli` 的 `dependencies` 精确锁定
+`@lania-cli-v2/core: 0.0.3` 与 7 个 `@lania-cli-v2/cmd-*: 0.0.3`，因此
+`npm i @lania-cli-v2/cli` 会因依赖 404 装不上。
+
+**核对证据（2026-12-20，只读查询，未私自发布）**：
+
+- `npm view @lania-cli-v2/cli version` → `0.0.3`
+- `npm view @lania-cli-v2/core version` → `404`（`npm error 404 Not Found`）
+- `npm view @lania-cli-v2/cmd-env version` → `404`
+- `packages/distribution/cli/npm/cli/package.json:16-23`：`dependencies` 含 `core` + 7 个
+  `cmd-*`（`0.0.3`），`optionalDependencies` 含 3 个 `cli-<platform>`（`0.0.3`）
+
+**正确发布顺序**（先底层后聚合，任何一步失败都必须停、不能跳过）：
+
+1. **平台包**（先，被上层包 `optionalDependencies` 引用）：
+   - `@lania-cli-v2/cmd-<cmd>-{darwin-arm64,linux-x64,win32-x64}`（7 命令 × 3 平台）
+   - `@lania-cli-v2/cli-{darwin-arm64,linux-x64,win32-x64}`
+2. **命令子包 + core**：`@lania-cli-v2/cmd-workspace|product|release|git|tools|env|pi`、
+   `@lania-cli-v2/core`
+3. **总包**：`@lania-cli-v2/cli`（它依赖 core + 7 个子包；必须最后发）
+
+> 说明：本文件只记录**顺序与现状**，不执行任何 `npm publish`；真实发布需用户显式授权、
+> 走 `publish-manifest` 工作流（`execute=true` + `dry_run=false`）。

@@ -271,3 +271,17 @@ TS/Py/Go/Dart 走 stdio 子进程，Hub 与端点代码都不认语言。
 本阶段未触碰任何既有消费点，因此不影响现有行为。
 
 > 当前状态（2026-11-07）：上述「尚未做」的接线项已完成，详见 §5 当前状态——`bridge_setup.rs` 两个统一入口、`HubBridgeProvider` 真实 attach / capability、`call_bridge` provider 优先 + 1:1 回落、TS `entry/envelope.ts` 统一 envelope；`lania-host` 已通过 `call_bridge` 接入 provider。1:1 `NodeBridgeClient` 直连链路作为兼容层刻意保留（未删除），`RuntimeKind` / `BridgeRegistry` 等非通信桥细节不在替换范围；§6 剩余未决问题（鉴权/超时/背压/命名空间细则）仍保持未决。`scripts/check-bridge-protocol.mjs` 边界扫描半径不变。
+
+> 当前状态（2026-12-20，Hub 单轨化收尾）：上一段的「1:1 回落刻意保留」与「`BridgeRegistry` 保留」**已作废**——
+>
+> - `call_bridge` / `call_runtime_bridge` / `toolchain.describe` / `config.loadLan` /
+>   `commands.resolveDynamic` / `hooks.invoke(Inline)` 全部经 `BridgeProvider`（Hub 单轨，无 1:1 回落）；
+> - `lania-host` 的 1:1 语言 bridge 登记清零：`register_{python,go,dart,rust}_bridge` /
+>   `register_runtime_bridge` / `bridge(kind)` / `has_runtime_bridge` / `runtime::bridges` 整文件删除；
+>   `RuntimeKind` 迁到 `runtime/runtime_kind.rs` 只服务项目语言判定（不再是通信 API）；
+> - 宿主侧 `NodeBridgeClient` 退化为 `request_factory_only()`（只构造 `BridgeRequest` + 持有 host
+>   RPC handler，`prefer_process_transport: false`；误调也只拿 mock 回执）；
+> - `LANIA_BRIDGE_MODE=hub` 保留为 **Hub 端点启动开关**（`hub_mode_command` / `attach_go|dart|rust_hub`
+>   注入），不是 1:1 回落开关；
+> - S1–S6（超时 124 / 重试策略 / stop 超时 / stop 后事件排空 / bridge.\* 端到端 / 同步泵让出）已修，
+>   契约 AC-2 已改为「清零」口径（`.conductor/contracts/2026-11-23/5860885b-hub-only-bridge.contract.md`）。

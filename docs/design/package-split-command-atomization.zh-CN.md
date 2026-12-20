@@ -1793,6 +1793,19 @@ ShimHost::command_binary("lan-env", std::env::current_exe().ok())
 - ✅ 阶段 8（已完成）：TS 侧帧层统一已就绪——新增 npm 包 `@lania-cli-v2/bridge-protocol`（BusFrame 生成物的可发布形态），bridge-runtime 新增 Hub endpoint 模式（`entry/hub-stdio.ts`，`LANIA_BRIDGE_MODE=hub` 启用，默认仍为 1:1 直连帧，零行为变化）。**施工当时未完成（本轮已落地）**：Rust 侧 `lania-node-bridge` 客户端改用 BusFrame、`lania-host` 的 `runtime/bridges.rs` 改走 `HubBridgeProvider`、golden 重录——这三项当时需要可链接 Rust 的环境验证（本机缺 MSVC C++ 链接组件）。
 - ✅ 阶段 9（总包角色收敛 + 子包管理面）：**总包不再静态链接命令**——`lania-cli` crate 移除 11 个命令 crate 依赖与注册，只保留 `config`（管理面）；总包 npm 包改为依赖全部命令子包（装总包 = 装齐子包），但每条命令的执行体始终是**其子包自己的二进制**。launcher 取消「总包直启单体」分支，**总是走调度模式**：命令是否可用只取决于对应子包是否安装（`LANIA_MONOLITH_BINARY` 保留为显式调试覆盖）。新增管理命令：① `lan package list|install|uninstall|update|enable|disable`（子包增删改查，状态存 `~/.lania/packages.json`，禁用不卸载）；② `lan config packages`（跨包查看各子包偏好）与 `lan config apply`（一键覆盖：把全局配置下发到**已声明该键**的子包，不做无差别灌入）；③ Rust 侧 `lan config get/set --package <pkg>` 读写单个子包的 `~/.lania/config/<pkg>.json`（复用 `lania-package-config` 引擎的包隔离与路径穿越防护）。`lan --help` 只显示**已安装且未禁用**的命令，未安装的命令不出现在命令信息中。`config` 正式进入调度表（12 条）。
 - ✅ 阶段 10（顶层目录收口）：顶层 `rust/` 目录删除——`rust/scripts/verify-runtimes*.sh` 迁至 `scripts/`、`rust/Cargo.lock` 删除（根 `Cargo.lock` 为唯一事实源）、`rust/rust/` 空残留删除、`.gitignore` 的 `rust/target/` 改为 `target/`；本机 linker 配置从 `rust/.cargo/config.toml` 迁至根 `.cargo/config.toml`（cargo 不再读取 `rust/.cargo/`；该文件不进版本库，见 `.git/info/exclude`）。
+- ✅ 阶段 11（子包管理面收口，2026-12-20，见 §11.3）：`lan package` 从「骨架」升级为**唯一**子包管理入口：
+  - 多目标 `<cmd...>` 与 `--all`（遍历 `known-commands.json` 的 7 个命令子包，含 product）；单个失败不中断、末尾汇总失败清单（`failed` 非空则退出码非 0）；
+  - `install/uninstall/update` 全部锚定**总包安装目录**（`packageRoot()` = realpath(`@lania-cli-v2/cli`)，
+    原子形态退到 core 自身目录），npm 一律 `--prefix <anchor>` + `cwd <anchor>`，**不改用户项目**；
+  - `update` 改「显式版本安装 + 校验」：`npm view` 取 latest → `npm install <pkg>@<ver>` →
+    读锚点 `node_modules` 的 `package.json.version` 校验，不等则报失败（不再是 no-op）；
+  - `lan --help` 对已安装子包输出 `命令 · 版本 · 已安装 · about`（版本读锚点 `node_modules`），
+    未安装给计数 + 指向 `lan package list`；已禁用单列提示；
+  - `lan package ui`（无 `--snapshot` 时需 TTY）：列表 7 个子包 + 版本 + 状态（已安装/未安装/已禁用），
+    按键 `i` 安装 / `u` 更新 / `x` 卸载（执行前确认），`--snapshot` 输出无交互帧；
+  - 子包**不做**任何包管理子命令（用户 2026-12-20 更正：包管理只有 `lan package` 一个入口）；
+  - 测试：`packages/distribution/core/npm/core/tests/package-management.node-test.mjs`（7 用例，
+    本地 HTTP registry + 夹具，覆盖 B2/B3/B4/B5/B8）。
 - ⬜ 其余阶段按本表推进。
 
 > 当前状态（2026-11-07）：阶段 8 已完成。本轮实际落地：① **Bridge 接线**——`packages/distribution/cli/rust/lania-host/src/bridge_setup.rs` 的 `maybe_run_rust_bridge()` / `configure_command_bridges()` 把 9 个命令 bin 与总包 `main.rs` 里重复的 B11 短路块、语言桥登记收敛为 1-2 行调用；`HubBridgeProvider` 不再为空 Hub，`register_language` 真正 attach 端点并声明 capability，`call_bridge` 优先走 provider、未命中 capability 回落既有 1:1 `NodeBridgeClient`（刻意保留的兼容层，行为不退化）；TS 侧 `entry/envelope.ts` 统一 1:1 与 `LANIA_BRIDGE_MODE=hub` 的 envelope。刻意不替换 runex `RuntimeProvider`、agent LLM provider、`RuntimeKind`、compiler `runtime-adapters/*` 等非通信桥模块，`scripts/check-bridge-protocol.mjs` 扫描半径不变。② **config 全子包**——10 个命令子包（add/build/create/dev/env/git/lint/pi/release/tools）全部带 `config` 二级命令，实现收敛到 `packages/foundation/package-config/rust/lania-command-config`；主包 `lan config get/set --package` / `packages` / `apply` 统一管理，`known-commands.json` 携带各子包 `configSchema`。③ **generate 归档**——顶级 `generate` 整体删除，完整代码保存在本地分支 `archive/generate-command`（指向删除前提交 `61d47b9`），后续重新设计。④ 命令数由 12 收敛为 **11**。本表与前文的历史数字、叙述均保留不改。
@@ -1926,6 +1939,53 @@ ShimHost::command_binary("lan-env", std::env::current_exe().ok())
 - **验收追加**（§5.7 G.6，计入 §7.2）：命令读配置 + 跑脚本在「全量 cli」与「`core + cmd-build` 独立安装」两种形态下输出逐字节一致；命令包源码 `grep -rn "std::fs::read|std::process::Command"` 必须为**空**（统一经 `ctx`）。
 
 > 一句话：每个命令"读配置 / 跑脚本"的能力都**已经设计**，且被收敛为命令包只依赖 `ctx.config` / `ctx.script` 两个访问器，命令自己不再直接碰文件系统和进程 spawn —— 这样既统一了行为，又不破坏按命令原子化拆分的初衷。
+
+---
+
+## 11.3 `lan package` 管理面（2026-12-20 收口）
+
+本节记录 `lan package` 在 2026-12-20 的最终行为（对应 `docs/operations/pending-followups-2026-12-20.md` B 区）。
+实现在 `packages/distribution/core/npm/core/bin/lan.mjs`（`packageRoot()` / `npmPackageArgs()` /
+`runPackageOperation()` / `runPackageCommand()` / `runPackageTmux()`）。
+
+### 契约
+
+- **唯一入口**：子包的安装/卸载/更新/启用/禁用/查询只有 `lan package` 一个入口；
+  **子包自身不做任何包管理子命令**（用户 2026-12-20 更正）。子包继续只提供业务命令 + `config`。
+- **锚点（作用域）**：`packageRoot()` = `realpath(require.resolve('@lania-cli-v2/cli/package.json'))` 的目录；
+  原子形态（无总包）退到 core 自身目录。所有 npm 调用带 `--prefix <锚点>` 且 `cwd = <锚点>`，
+  **绝不改写用户项目**（`package.json` / `node_modules` 零触碰；测试 B3 断言）。
+  - 用 `fs.realpathSync` 的原因：pnpm/工作区里 `node_modules/@lania-cli-v2/cli` 是指向总包实体目录的
+    junction，若拿链接路径当 `--prefix`，npm 会把子包装进链接目标的 `node_modules`（用户不可见的实体目录）。
+- **`update` 不是 no-op**：`npm view <pkg> version --json` 取 latest → `npm install <pkg>@<ver>` →
+  读锚点 `node_modules/<pkg>/package.json` 的 `version` 校验；`before === latest` 直接报「已是最新」，
+  安装后版本不等则失败（B2）。
+- **多目标 / `--all`**：`install|uninstall|update <cmd...>` 支持多个参数；`--all` 遍历
+  `known-commands.json` 的 7 个命令子包（workspace/product/release/git/tools/env/pi）。
+  `--all` 与具体名字互斥。**单个失败不中断**，末尾汇总「完成：N 成功，M 失败」+ 失败清单（非 0 退出码）。
+- **`lan --help`**：已安装（且未禁用）子包展示 `命令 · 版本 · 已安装 · about`（版本读锚点
+  `node_modules` 的 `package.json`）；未安装给计数 + 指向 `lan package list`；已禁用单列计数。
+  未安装命令不逐条列出（沿用「只列已安装」的旧契约）。
+- **TUI**：`lan package ui`（必须 TTY）列表 7 个子包 + 版本 + 状态（已安装/未安装/已禁用）；
+  `i` 安装 / `u` 更新 / `x` 卸载，执行前确认（Enter 确认 / Esc 取消）；`--snapshot`
+  输出无交互帧（对齐 `lan env ui --snapshot` / `lan pi --snapshot` 的既有惯例）。
+- **与单独安装互不影响**：独立 `npm i @lania-cli-v2/cmd-env` 的 bin wrapper 照常可执行
+  （其 `bin/lan-env.mjs` 经 `require.resolve` 找平台包）；总包形态卸载某子包不影响其它子包与总包自身。
+
+### 测试
+
+- `packages/distribution/core/npm/core/tests/package-management.node-test.mjs`（7 用例）：
+  夹具 `package-fixture.mjs` 在临时目录搭「总包目录 + 原子形态 core + 假 registry（本地 HTTP）+
+  用户项目」，断言 B2/B3/B4/B5/B8；`local-registry.mjs` 是测试用最小 HTTP registry
+  （npm 10 的 pacote 只认 http(s)，所以用真 HTTP 而不是 `file:` 目录）。
+- 运行：`node --test packages/distribution/core/npm/core/tests/package-management.node-test.mjs`。
+- 既有原子形态 smoke：`node scripts/smoke-core-dispatch.mjs`（core + cmd-env 调度 + help/package list）。
+
+### 发布顺序（B7，2026-12-20 核对）
+
+npm 上 `@lania-cli-v2/cli` 0.0.3 可见，但 `@lania-cli-v2/core` 与 `@lania-cli-v2/cmd-*` 查询 404，
+所以 `npm i @lania-cli-v2/cli` 当前装不上。正确顺序：**平台包 → 命令子包 + core → 总包 `cli`**；
+详见 `docs/operations/publish-ci.md` §6。本文档不执行发布。
 
 ---
 
