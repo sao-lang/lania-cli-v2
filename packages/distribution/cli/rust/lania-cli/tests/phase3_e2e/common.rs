@@ -72,15 +72,25 @@ pub(crate) fn resolve_command_argv<'a>(args: &'a [&'a str]) -> (PathBuf, &'a [&'
     } else {
         format!("lan-{exe_command}")
     };
-    let candidate = cli
+    let parent = cli
         .parent()
         .expect("cli binary should have a parent dir")
-        .join(exe_name);
+        .to_path_buf();
+    let candidate = parent.join(&exe_name);
     if candidate.exists() {
-        (candidate, forwarded)
-    } else {
-        (cli, args)
+        return (candidate, forwarded);
     }
+    // cargo >= 1.100 把 `CARGO_BIN_EXE_lania-cli` 指向
+    // `target/debug/build/lania-cli/<hash>/out/lania_cli`（cargo 1.99 仍指向
+    // `target/debug/lania_cli`），此时 `cli.parent()` 是 out/ 目录，子包二进制
+    // `lan-<cmd>` 仍落在 `target/debug/`。用 CARGO_MANIFEST_DIR 推导仓库 target
+    // 落点作为回落，避免 e2e 夹具与 cargo 输出布局耦合。
+    let target_debug = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../../target/debug");
+    let candidate = target_debug.join(&exe_name);
+    if candidate.exists() {
+        return (candidate, forwarded);
+    }
+    (cli, args)
 }
 
 pub(crate) fn run_cli(
