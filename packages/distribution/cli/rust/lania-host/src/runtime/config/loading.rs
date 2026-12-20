@@ -114,22 +114,39 @@ impl HostRuntime {
             params["candidates"] = json!(candidates);
         }
 
-        let exchange = self
-            .services
-            .node_bridge
-            .call_async(self.services.node_bridge.request("config.loadLan", params))
-            .await?;
-        let payload = exchange
-            .response
-            .result
-            .as_ref()
-            .ok_or_else(|| anyhow!("config.loadLan returned no payload"))?;
-        let mut snapshot = ConfigService::load_lan_snapshot(payload)?;
+        // Hub 单轨（A4 清零后的漏网 1:1 调用）：`config.loadLan` 经注入的 BridgeProvider
+        // 精确路由到 Node 端点（`config` 切片 announce 了该方法）。不能再用
+        // `node_bridge.call_async`——那会走 `prefer_process_transport=false` 的 mock 回执
+        // （空配置、无 loadError/validationErrors），§6.5.9「加载失败不静默」因此失效。
+        let payload = match self.bridge_provider() {
+            Some(provider) => {
+                let request = self.services.node_bridge.request("config.loadLan", params);
+                let exchange = provider
+                    .call(&request.method, request.params)
+                    .await
+                    .map_err(|error| anyhow!("config.loadLan via hub failed: {error}"))?;
+                exchange.result
+            }
+            // 未注入 provider 的命令（纯 Rust 的 env/config 等）：保持 1:1 句柄的
+            // 纯配置加载语义（此时 node_bridge 的 mock 回执给出空配置，不会阻断命令）。
+            None => {
+                let exchange = self
+                    .services
+                    .node_bridge
+                    .call_async(self.services.node_bridge.request("config.loadLan", params))
+                    .await?;
+                exchange
+                    .response
+                    .result
+                    .ok_or_else(|| anyhow!("config.loadLan returned no payload"))?
+            }
+        };
+        let mut snapshot = ConfigService::load_lan_snapshot(&payload)?;
         // bridge 加载失败时不再静默返回空配置（§6.5.9）：把错误并入
         // `validation_errors`，CLI 层以 warning 展示，不阻断命令。
         snapshot
             .validation_errors
-            .extend(load_error_validation_entries(payload));
+            .extend(load_error_validation_entries(&payload));
 
         let resolved_payload = self
             .state
@@ -172,7 +189,7 @@ impl HostRuntime {
             snapshot = ConfigService::load_lan_snapshot(&rebuilt_payload)?;
             snapshot
                 .validation_errors
-                .extend(load_error_validation_entries(payload));
+                .extend(load_error_validation_entries(&payload));
         }
 
         Ok(snapshot)

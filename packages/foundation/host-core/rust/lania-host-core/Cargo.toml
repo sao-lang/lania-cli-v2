@@ -10,6 +10,10 @@ description = "零语言 bridge / 零 bridge-hub 的宿主接缝：BridgeProvide
 anyhow.workspace = true
 async-trait.workspace = true
 serde_json.workspace = true
+# `call_with_policy` 默认实现与 `CallPolicy` 的取消等待需要 tokio time / CancellationToken。
+tokio.workspace = true
+tokio-util.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
+tokio-util.workspace = true

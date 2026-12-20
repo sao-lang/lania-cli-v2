@@ -17,7 +17,7 @@ use lania_agent_core::{
     AgentEvent, PromptOutcome, PromptRequest, SessionInfo, SessionSpec, SessionState,
 };
 use lania_host::{BridgeProvider, BridgeProviderEvent};
-use lania_node_bridge::{BridgeEventMethod, RequestFactory};
+use lania_node_bridge::RequestFactory;
 
 /// 基于 Hub provider 的会话客户端（单轨，无 1:1 NodeBridgeClient）。
 ///
@@ -38,7 +38,9 @@ impl BridgeAgentSessionClient {
 #[async_trait]
 impl AgentSessionClient for BridgeAgentSessionClient {
     async fn create(&self, spec: &SessionSpec) -> Result<SessionInfo> {
-        let request = self.factory.request("agent.session.create", spec.create_params());
+        let request = self
+            .factory
+            .request("agent.session.create", spec.create_params());
         let result = self.call(&request.method, request.params).await?;
         Ok(SessionInfo::from_result(&spec.session_id, &result))
     }
@@ -52,24 +54,34 @@ impl AgentSessionClient for BridgeAgentSessionClient {
         // Hub 流式调用：事件到达即回调（逐 token 渲染），不等 response。
         let result = self
             .provider
-            .call_stream(&bridge_request.method, bridge_request.params, &mut |event: BridgeProviderEvent| {
-                if let Some(parsed) = AgentEvent::from_method(&event.method, &event.params) {
-                    on_event(parsed);
-                }
-            })
+            .call_stream(
+                &bridge_request.method,
+                bridge_request.params,
+                &mut |event: BridgeProviderEvent| {
+                    if let Some(parsed) = AgentEvent::from_method(&event.method, &event.params) {
+                        on_event(parsed);
+                    }
+                },
+            )
             .await?;
         Ok(prompt_outcome_from_result(&result))
     }
 
     async fn interrupt(&self, session_id: &str) -> Result<()> {
-        self.call("agent.interrupt", serde_json::json!({ "sessionId": session_id }))
-            .await?;
+        self.call(
+            "agent.interrupt",
+            serde_json::json!({ "sessionId": session_id }),
+        )
+        .await?;
         Ok(())
     }
 
     async fn state(&self, session_id: &str) -> Result<SessionState> {
         let result = self
-            .call("agent.state", serde_json::json!({ "sessionId": session_id }))
+            .call(
+                "agent.state",
+                serde_json::json!({ "sessionId": session_id }),
+            )
             .await?;
         Ok(SessionState {
             is_streaming: result
@@ -97,7 +109,10 @@ impl AgentSessionClient for BridgeAgentSessionClient {
     async fn close(&self, session_id: &str) -> Result<()> {
         // 关闭失败不该阻塞退出流程。
         let _ = self
-            .call("agent.session.dispose", serde_json::json!({ "sessionId": session_id }))
+            .call(
+                "agent.session.dispose",
+                serde_json::json!({ "sessionId": session_id }),
+            )
             .await;
         Ok(())
     }
@@ -126,19 +141,13 @@ struct BridgeInterrupt {
 #[async_trait]
 impl SessionInterrupt for BridgeInterrupt {
     async fn interrupt(&self, session_id: &str) -> Result<()> {
-        let request = self
-            .factory
-            .request("agent.interrupt", serde_json::json!({ "sessionId": session_id }));
+        let request = self.factory.request(
+            "agent.interrupt",
+            serde_json::json!({ "sessionId": session_id }),
+        );
         let _ = self.provider.call(&request.method, request.params).await;
         Ok(())
     }
-}
-
-fn method_name(method: &BridgeEventMethod) -> String {
-    serde_json::to_value(method)
-        .ok()
-        .and_then(|value| value.as_str().map(ToOwned::to_owned))
-        .unwrap_or_default()
 }
 
 /// 便于测试/替换的构造入口（Hub 单轨：不再接受 NodeBridgeClient）。
@@ -148,4 +157,3 @@ pub fn bridge_client(
 ) -> Box<dyn AgentSessionClient + Send> {
     Box::new(BridgeAgentSessionClient::new(provider, factory))
 }
-

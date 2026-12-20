@@ -14,7 +14,7 @@ use std::env;
 use anyhow::{anyhow, Result};
 use lania_cli_kit::run_single_command;
 use lania_command_runtime::{parse_runtime_args, resolve_payload, RuntimeAction};
-use lania_host::{plugin::EmptyPlugin, Host, HostRuntime};
+use lania_host::{configure_command_bridges, plugin::EmptyPlugin, Host, HostRuntime};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -30,6 +30,10 @@ async fn main() -> Result<()> {
     host.initialize().await?;
 
     let cwd = env::current_dir()?.display().to_string();
+    // 先装配 Hub provider：`commands.resolveDynamic` / `config.loadLan` 走 provider 单轨，
+    // 动态命令 bootstrap 需要 provider 已注入（与总包/命令 bin 同一顺序，2026-12-20 修正）。
+    // 失败不阻断设施本身（`--list` 仍可返回空列表）。
+    let _ = configure_command_bridges(&mut host, std::path::Path::new(&cwd), false).await;
     // 项目级动态命令由 node-bridge 解析（commands.resolveDynamic）；
     // 解析失败不阻断设施本身（`--list` 仍可返回空列表）。
     let _ = host.bootstrap_project_extensions_from_cwd_async(cwd.clone()).await;

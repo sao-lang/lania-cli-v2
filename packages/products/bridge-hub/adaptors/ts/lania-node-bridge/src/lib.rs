@@ -6,9 +6,9 @@ use anyhow::Result;
 use std::sync::Arc;
 
 pub use client::{
-    hub_mode_command, AddTemplateBridgeCapability, BridgeActiveCall, BridgeClientConfig, BridgeLaunchSpec,
-    CommitBridgeCapability, CompilerBridgeCapability, ConfigBridgeCapability,
-    LintBridgeCapability, NodeBridgeClient, TemplateBridgeCapability,
+    hub_mode_command, request_factory_only, AddTemplateBridgeCapability, BridgeActiveCall,
+    BridgeClientConfig, BridgeLaunchSpec, CommitBridgeCapability, CompilerBridgeCapability,
+    ConfigBridgeCapability, LintBridgeCapability, NodeBridgeClient, TemplateBridgeCapability,
 };
 pub use protocol::{
     normalize_diagnostics, parse_diag_line, BridgeError, BridgeEvent, BridgeEventMethod,

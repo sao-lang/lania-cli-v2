@@ -9,16 +9,14 @@
 //! 真正的 transport、超时与重试细节在 `bridge_helpers.rs`，这里更关注“对命令来说一次 bridge 调用意味着什么”。
 
 use anyhow::Result;
+use lania_bridge_host::node_bridge::{BridgeEvent, BridgeExchange, BridgeRequest, BridgeResponse};
 use lania_hooks::hook_keys;
+use lania_host_core::{BridgeProviderEvent, CallError, CallPolicy};
 use lania_logger::LogLevel;
-use lania_bridge_host::node_bridge::{
-    BridgeEvent, BridgeExchange, BridgeRequest, BridgeResponse, NodeBridgeClient,
-};
-use lania_host_core::BridgeProviderEvent;
 use lania_workflows::WorkflowExecution;
 use serde_json::json;
+use tokio_util::sync::CancellationToken;
 
-use super::bridge_helpers::BridgeDispatchResult;
 use super::context::{CommandExecutionContext, ExecutionError};
 use super::types::{BridgeCommandRun, CommandExecution, EXIT_CANCELLED, EXIT_RUNTIME_ERROR};
 use crate::RuntimeKind;
@@ -95,58 +93,35 @@ impl<'a> CommandExecutionContext<'a> {
                 request.method
             ),
         })?;
-        let attempt = tokio::time::timeout(
-            std::time::Duration::from_millis(self.policy.timeout_ms),
-            provider.call(&request.method, request.params.clone()),
-        )
-        .await;
-        let provider_exchange = match attempt {
-            Ok(Ok(exchange)) => exchange,
-            Ok(Err(err)) => {
-                return Err(ExecutionError {
-                    exit_code: EXIT_RUNTIME_ERROR,
-                    message: format!(
-                        "hub bridge call {} failed: {err} (no 1:1 fallback)",
-                        request.method
-                    ),
-                }
-                .into());
+        // 取消令牌：Ctrl-C 时立即打断 provider 的等待（S1：不再只能等满 timeout）。
+        // 注意：`auto_interrupt_after_ms`（测试/调试用的自动中断）**不**在调用阶段生效——
+        // 它只属于长任务等待阶段（`maybe_wait_for_shutdown`）：在那里中断才会产生
+        // `interrupted=true` → EXIT_CANCELLED(130)。若调用阶段也响应它，`lan dev` 这类
+        // 长任务在请求还没返回时就被取消，返回的是 E_CANCELLED(2)，与 e2e 期望的 130 不符。
+        let cancel = CancellationToken::new();
+        let signal_cancel = cancel.clone();
+        let signal_task = tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                signal_cancel.cancel();
             }
-            Err(_) => {
-                return Err(ExecutionError {
-                    exit_code: EXIT_RUNTIME_ERROR,
-                    message: format!(
-                        "hub bridge call {} timed out after {}ms (no 1:1 fallback)",
-                        request.method, self.policy.timeout_ms
-                    ),
-                }
-                .into());
-            }
+        });
+        let policy = CallPolicy::new(self.policy.timeout_ms, self.policy.retry_attempts)
+            .with_cancel(cancel.clone());
+        let outcome = provider
+            .call_with_policy(&request.method, request.params.clone(), &policy)
+            .await;
+        self.cancel_abort_handles(&cancel, signal_task, None);
+
+        let provider_exchange = match outcome {
+            Ok(exchange) => exchange,
+            Err(error) => return Err(self.bridge_call_error(&request.method, error)),
         };
         // Hub 单轨：把端点事件流转换回 node-bridge 的 BridgeEvent，
         // 复用现有 apply_bridge_events 渲染链，保证进度/日志不退化。
-        let events = provider_exchange
-            .events
-            .into_iter()
-            .filter_map(|event: BridgeProviderEvent| {
-                match serde_json::from_value::<BridgeEvent>(json!({
-                    "method": event.method,
-                    "params": event.params,
-                })) {
-                    Ok(event) => Some(event),
-                    Err(_) => {
-                        self.log(
-                            LogLevel::Warn,
-                            "command_execute",
-                            Some(request.method.clone()),
-                            format!("drop undecodable hub event: {}", event.method),
-                        );
-                        None
-                    }
-                }
-            })
-            .collect::<Vec<_>>();
+        let events = self.hub_events_to_bridge_events(&request.method, provider_exchange.events);
         // 事件副作用必须在 response 错误上抛前消费（与 1:1 链路一致）。
+        // Hub 路径下协议级失败已经以 `CallError` 返回（见上），这里构造的 `error`
+        // 恒为 `None`：保留 `BridgeResponse` 结构，供 after-hook 与下游输出层使用。
         let exchange = BridgeExchange {
             response: BridgeResponse {
                 id: request.id.clone(),
@@ -156,10 +131,6 @@ impl<'a> CommandExecutionContext<'a> {
             events,
         };
         self.apply_bridge_events(&request, &exchange);
-        let BridgeDispatchResult { exchange, active } = BridgeDispatchResult {
-            exchange,
-            active: None,
-        };
         if let Some(error) = exchange.response.error.as_ref() {
             // after hook 使用 parallel：不影响主流程（仅用于观测/上报）。
             // 失败和成功都发 after hook，说明 hook 的职责是“记录这次调用发生了什么”，
@@ -205,17 +176,19 @@ impl<'a> CommandExecutionContext<'a> {
                 .await
                 .ok();
         }
-        // 统一把协议错误映射成 ExecutionError（保留 exit code），并附带足够上下文用于定位。
-        self.raise_bridge_error(&request, &exchange.response.error)?;
+        // 协议级错误已在 `call_with_policy` 处统一映射为 `bridge_call_error`
+        // （S1：`E_TIMEOUT` → `EXIT_TIMEOUT` 124，其余 → `EXIT_RUNTIME_ERROR`），
+        // 这里的 `exchange.response.error` 恒为 None（Hub 路径），不再需要 1:1 的
+        // `raise_bridge_error` 二次提升（A3 S1/S6 清理）。
 
         // 对“长任务”做特殊处理：等待用户 Ctrl-C，然后发送 follow-up shutdown 请求。
         // 这让 dev/watch 场景不会“命令立刻返回”，而是保持与用户交互一致。
-        let (follow_up, interrupted) = self
-            .maybe_wait_for_shutdown(&request, &exchange, active)
-            .await?;
+        // （S3/S6：Hub 路径没有 1:1 active 句柄，运行期事件由 provider.drain_events() 泵出。）
+        let (follow_up, interrupted) = self.maybe_wait_for_shutdown(&request, &exchange).await?;
         if let Some(shutdown) = follow_up.as_ref() {
-            // follow-up shutdown 本身也可能失败，因此这里同样要经过统一错误映射。
-            self.raise_bridge_error(&request, &shutdown.response.error)?;
+            // 长任务停止的 `compiler.stop` 失败（含超时）已在 `maybe_wait_for_shutdown`
+            // 内以 Err 上抛并带足够上下文；`shutdown.response.error` 恒为 None。
+            debug_assert!(shutdown.response.error.is_none());
         }
 
         Ok(BridgeCommandRun {
@@ -231,13 +204,9 @@ impl<'a> CommandExecutionContext<'a> {
     /// 各语言 bridge（Python/Go/Dart/Rust）的真实 endpoint 已以 Hub 端点身份接入，
     /// 声明各自 lint.*/build.* 能力。这里经 Hub provider 按 method 精确路由，
     /// 与 call_bridge 走同一条单轨 —— 不再直接 spawn 1:1 NodeBridgeClient。
-    /// `client` 参数仅保留给调用方构造 BridgeRequest（method + params），不参与执行。
+    /// 请求对象由 `ctx.request_factory()` 构造后直接传入（A4 清零后不再有 1:1 客户端参数）。
     /// 返回 `Err` 表示对应能力不可用 —— 调用方据此回落到 Rust 侧 CLI spawn。
-    pub async fn call_runtime_bridge(
-        &self,
-        _client: &NodeBridgeClient,
-        request: BridgeRequest,
-    ) -> Result<BridgeExchange> {
+    pub async fn call_runtime_bridge(&self, request: BridgeRequest) -> Result<BridgeExchange> {
         self.log(
             LogLevel::Debug,
             "command_execute",
@@ -251,44 +220,13 @@ impl<'a> CommandExecutionContext<'a> {
                 request.method
             ),
         })?;
-        let attempt = tokio::time::timeout(
-            std::time::Duration::from_millis(self.policy.timeout_ms),
-            provider.call(&request.method, request.params.clone()),
-        )
-        .await;
-        let provider_exchange = match attempt {
-            Ok(Ok(exchange)) => exchange,
-            Ok(Err(err)) => {
-                return Err(ExecutionError {
-                    exit_code: EXIT_RUNTIME_ERROR,
-                    message: format!("hub runtime bridge call {} failed: {err}", request.method),
-                }
-                .into());
-            }
-            Err(_) => {
-                return Err(ExecutionError {
-                    exit_code: EXIT_RUNTIME_ERROR,
-                    message: format!(
-                        "hub runtime bridge call {} timed out after {}ms",
-                        request.method, self.policy.timeout_ms
-                    ),
-                }
-                .into());
-            }
-        };
-        let events = provider_exchange
-            .events
-            .into_iter()
-            .filter_map(|event: BridgeProviderEvent| {
-                match serde_json::from_value::<BridgeEvent>(json!({
-                    "method": event.method,
-                    "params": event.params,
-                })) {
-                    Ok(event) => Some(event),
-                    Err(_) => None,
-                }
-            })
-            .collect::<Vec<_>>();
+        // 与 call_bridge 同一套宿主策略（deadline + 重试 + 取消，S1）。
+        let policy = CallPolicy::new(self.policy.timeout_ms, self.policy.retry_attempts);
+        let provider_exchange = provider
+            .call_with_policy(&request.method, request.params.clone(), &policy)
+            .await
+            .map_err(|error| self.bridge_call_error(&request.method, error))?;
+        let events = self.hub_events_to_bridge_events(&request.method, provider_exchange.events);
         let exchange = BridgeExchange {
             response: BridgeResponse {
                 id: request.id.clone(),
@@ -301,6 +239,65 @@ impl<'a> CommandExecutionContext<'a> {
         // 与 call_bridge 一致；不调用会让这些事件静默丢弃。
         self.apply_bridge_events(&request, &exchange);
         Ok(exchange)
+    }
+
+    /// 把 `CallError` 映射成宿主的 `ExecutionError`（S1：超时保留 124）。
+    fn bridge_call_error(&self, method: &str, error: CallError) -> anyhow::Error {
+        let exit_code = if error.is_timeout() {
+            crate::EXIT_TIMEOUT
+        } else {
+            EXIT_RUNTIME_ERROR
+        };
+        ExecutionError {
+            exit_code,
+            message: format!(
+                "hub bridge call {} failed: {} (no 1:1 fallback)",
+                method, error
+            ),
+        }
+        .into()
+    }
+
+    /// 把 Hub 事件转回 `BridgeEvent` 并交给统一渲染链；无法解码的事件记 Warn（不静默吞）。
+    pub(super) fn hub_events_to_bridge_events(
+        &self,
+        method: &str,
+        provider_events: Vec<BridgeProviderEvent>,
+    ) -> Vec<BridgeEvent> {
+        provider_events
+            .into_iter()
+            .filter_map(|event: BridgeProviderEvent| {
+                match serde_json::from_value::<BridgeEvent>(json!({
+                    "method": event.method,
+                    "params": event.params,
+                })) {
+                    Ok(event) => Some(event),
+                    Err(_) => {
+                        self.log(
+                            LogLevel::Warn,
+                            "command_execute",
+                            Some(method.to_string()),
+                            format!("drop undecodable hub event: {}", event.method),
+                        );
+                        None
+                    }
+                }
+            })
+            .collect()
+    }
+
+    /// 结束 Ctrl-C / 自动中断的监听任务（取消令牌已消费）。
+    fn cancel_abort_handles(
+        &self,
+        cancel: &CancellationToken,
+        signal_task: tokio::task::JoinHandle<()>,
+        auto_cancel_task: Option<tokio::task::JoinHandle<()>>,
+    ) {
+        signal_task.abort();
+        if let Some(task) = auto_cancel_task {
+            task.abort();
+        }
+        let _ = cancel;
     }
 
     /// 运行时判定（§5.1）并在有歧义时给一条 warning，返回最终生效的运行时。
@@ -375,14 +372,30 @@ impl<'a> CommandExecutionContext<'a> {
     async fn toolchain_command(&self, kind: RuntimeKind, action: &str) -> Option<Vec<String>> {
         // Hub 单轨：toolchain.describe 由 Node 端点实现并 announce，经 Hub 精确路由。
         // 不再直接 spawn 1:1 NodeBridgeClient。
+        // 终审 §1.3 指出旧 `.ok()?.ok()?` 会把超时/失败/缺结果全部静默吞成 None；
+        // 这里把失败（带结构化错误码）记 Warn 后再返回 None（"不路由"仍是调用方语义）。
         let provider = self.bridge_provider()?;
-        let exchange = tokio::time::timeout(
-            std::time::Duration::from_millis(self.policy.timeout_ms),
-            provider.call("toolchain.describe", serde_json::json!({})),
-        )
-        .await
-        .ok()?
-        .ok()?;
+        let policy = CallPolicy::new(self.policy.timeout_ms, self.policy.retry_attempts);
+        let exchange = match provider
+            .call_with_policy("toolchain.describe", serde_json::json!({}), &policy)
+            .await
+        {
+            Ok(exchange) => exchange,
+            Err(error) => {
+                self.log(
+                    LogLevel::Warn,
+                    "command_execute",
+                    Some("toolchain.describe".to_string()),
+                    format!(
+                        "toolchain.describe failed for runtime {} ({}): {}",
+                        kind.id(),
+                        action,
+                        error
+                    ),
+                );
+                return None;
+            }
+        };
         let result = exchange.result;
         let runtimes = result.get("runtimes")?.as_array()?;
         let entry = runtimes

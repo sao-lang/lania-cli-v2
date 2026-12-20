@@ -23,14 +23,26 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{anyhow, Result};
 use crate::protocol::RequestFactory;
+use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 mod capabilities;
 mod process;
 mod transport;
+
+/// 构造纯请求工厂形态的 `NodeBridgeClient`：不 spawn 进程、不发起任何 1:1 调用。
+///
+/// Hub 单轨化后宿主（`CommandExecutionContext` / `HostRuntime`）只把它当
+/// `RequestFactory` 用（构造 `BridgeRequest` 对象）。`prefer_process_transport: false`
+/// 保证即使有人误调 `call_async`，也只会拿到 mock 回执而不会拉起被废弃的 1:1 进程。
+pub fn request_factory_only() -> NodeBridgeClient {
+    NodeBridgeClient::new(BridgeClientConfig {
+        prefer_process_transport: false,
+        ..BridgeClientConfig::default()
+    })
+}
 
 /// 构造一个以 Hub endpoint 模式运行的真实 Node bridge 子进程命令。
 ///
@@ -44,6 +56,8 @@ pub fn hub_mode_command(endpoint_id: &str) -> Result<std::process::Command> {
     let spec = process::bridge_launch_spec()?;
     let mut command = std::process::Command::new(&spec.program);
     command
+        // tsx 在 Node 22+/26 上的 DEP0205 弃用警告会经 stderr 透传到 CLI（见 process_transport.rs）。
+        .arg("--no-deprecation")
         .args(&spec.args)
         .current_dir(&spec.package_dir)
         .env("LANIA_BRIDGE_MODE", "hub")

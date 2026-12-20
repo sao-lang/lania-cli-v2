@@ -7,14 +7,14 @@
 
 use std::sync::Arc;
 
+use lania_bridge_host::node_bridge::NodeBridgeClient;
 use lania_command::CommandSpec;
-use lania_host_core::BridgeSlot;
 use lania_exec::ExecService;
 use lania_fs::FsService;
 use lania_git::GitService;
 use lania_hooks::{HookBusImpl, HookRuntime, HookSnapshot};
+use lania_host_core::BridgeSlot;
 use lania_logger::LoggerService;
-use lania_bridge_host::node_bridge::NodeBridgeClient;
 use lania_pm::PackageManagerService;
 use lania_progress::ProgressService;
 use lania_prompt::PromptService;
@@ -29,8 +29,6 @@ use crate::{
     },
     CapabilityResolver,
 };
-
-use self::bridges::SharedBridgeRegistry;
 
 pub use self::config::{
     PluginManifest, ProjectExtensionBootstrapSummary, ProjectPluginReport, RuntimeSummary,
@@ -61,10 +59,9 @@ pub(super) struct HostRuntimeServices {
     pub(super) git: GitService,
     pub(super) package_manager: PackageManagerService,
     pub(super) runtime: RuntimeService,
-    /// JS 簇（node / bun / deno）共用的 bridge 客户端。
+    /// 请求构造工厂（`RequestFactory`）形态的 node bridge 句柄：只构造 `BridgeRequest`
+    /// 对象、持有 host RPC handler，不发起 1:1 调用（Hub 单轨，S6/A4）。
     pub(super) node_bridge: NodeBridgeClient,
-    /// 其他运行时的 bridge 注册表（懒加载）。
-    pub(super) bridges: SharedBridgeRegistry,
 }
 
 pub(super) struct HostRuntimeState {
@@ -109,13 +106,13 @@ mod dynamic;
 mod execute;
 mod host_rpc;
 mod lifecycle;
+mod runtime_kind;
 
 #[cfg(test)]
 mod tests;
-
-pub mod bridges;
 
 pub use self::detect::{
     decide_runtime, default_lint_tool, detect_project_runtime, detect_runtime, RuntimeDecision,
     FEATURE_PRIORITY,
 };
+pub use self::runtime_kind::RuntimeKind;

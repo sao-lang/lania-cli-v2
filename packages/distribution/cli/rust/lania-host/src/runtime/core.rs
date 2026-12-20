@@ -6,12 +6,12 @@
 use std::{env, sync::Arc};
 
 use anyhow::Result;
+use lania_bridge_host::node_bridge::NodeBridgeClient;
 use lania_exec::ExecService;
 use lania_fs::FsService;
 use lania_git::GitService;
 use lania_hooks::HookBusImpl;
 use lania_logger::{LogLevel, LoggerService};
-use lania_bridge_host::node_bridge::{BridgeClientConfig, NodeBridgeClient};
 use lania_pm::PackageManagerService;
 use lania_progress::ProgressService;
 use lania_prompt::PromptService;
@@ -25,7 +25,6 @@ use crate::{
     },
 };
 
-use super::bridges::RuntimeKind;
 use super::{
     host_rpc::{HostRpcAdapter, HostRpcAdapterDeps},
     HostRuntime, HostRuntimeRegistries, HostRuntimeServices, HostRuntimeState,
@@ -47,7 +46,10 @@ impl HostRuntime {
         let package_manager = PackageManagerService;
         let runtime = RuntimeService::new();
         let prompt = PromptService::default();
-        let node_bridge = NodeBridgeClient::new(BridgeClientConfig::default())
+        // Hub 单轨化（S6/A4）：宿主不再发起 1:1 node bridge 调用。这里只保留
+        // 「请求构造工厂」（`request_factory()`）与 Hub provider 需要的 host RPC handler；
+        // `prefer_process_transport: false` 意味着即使误调 `call_async` 也不会拉起 1:1 进程。
+        let node_bridge = lania_bridge_host::node_bridge::request_factory_only()
             .with_host_rpc_handler(HostRpcAdapter::new(HostRpcAdapterDeps {
                 exec: exec.clone(),
                 git: git.clone(),
@@ -76,7 +78,6 @@ impl HostRuntime {
                 package_manager,
                 runtime,
                 node_bridge,
-                bridges: super::bridges::shared_registry(),
             },
             state: HostRuntimeState {
                 hooks: Arc::new(HookBusImpl::new()),
@@ -107,6 +108,11 @@ impl HostRuntime {
         self.registries.plugin_registry.register(plugin)
     }
 
+    /// 握手预览：由请求工厂按协议版本/能力构造（纯数据，不发起任何 1:1 调用）。
+    ///
+    /// 原实现 `self.services.node_bridge.handshake_request()` 读的是 1:1 `NodeBridgeClient`
+    /// 的协议版本字段；Hub 单轨（A4）下 node bridge 句柄退化为纯请求工厂，
+    /// 这里改为直接按默认协议版本构造 `HandshakeRequest`。
     pub fn handshake_preview(&self) -> lania_bridge_host::node_bridge::HandshakeRequest {
         self.services.node_bridge.handshake_request()
     }
@@ -152,104 +158,22 @@ impl HostRuntime {
     }
 
     /// Hub provider 复用的 host RPC handler：Node 经 Hub 反向调用宿主 fs/git/exec 时
-    /// 走同一份实现，与 1:1 链路语义一致。
+    /// 走同一份实现。
     pub fn host_rpc_handler(&self) -> Option<lania_bridge_host::node_bridge::HostRpcHandlerRef> {
         self.services.node_bridge.host_rpc_handler()
     }
 
-    /// 按运行时取 1:1 bridge 客户端（§5.3 回落链路）。
-    ///
-    /// JS 簇（node / bun / deno）永远返回共享的 node bridge；
-    /// 其他运行时若未登记/未启动，返回错误 —— 调用方据此回落到 CLI spawn（§5.3）。
-    ///
-    /// 新总线优先是在 `call_bridge` 的执行分发处判断的：`bridge_slot` 已 attach
-    /// 时先走 `BridgeProvider`，未命中 capability 才回落到这里的 1:1 客户端。
-    /// 本方法保持返回具体 `NodeBridgeClient`，因此不改变既有回落语义。
-    pub fn bridge(&self, kind: RuntimeKind) -> Result<NodeBridgeClient> {
-        self.services
-            .bridges
-            .borrow()
-            .client_for(kind, &self.services.node_bridge)
+    /// 纯请求构造器（`BridgeRequest` 对象），不做任何 1:1 调用。
+    pub fn request_factory(&self) -> &lania_bridge_host::node_bridge::RequestFactory {
+        &self.services.node_bridge
     }
 
-    /// 登记一个独立运行时 bridge 的可执行文件（不启动进程）。
-    pub fn register_runtime_bridge(
-        &self,
-        kind: RuntimeKind,
-        program: crate::runtime::bridges::BridgeProgram,
-    ) -> Result<()> {
-        self.services.bridges.borrow_mut().register(kind, program)
-    }
-
-    /// 登记内置的 Python bridge（`lan-py-bridge`，§3.3）。
-    ///
-    /// 失败（没有 python 解释器）时**不报错**：回落矩阵要求「装了就更好，不装也能用」
-    /// （§5.3），因此这里按 best-effort 处理，由调用方用 `has_runtime_bridge` 判断。
-    pub fn register_python_bridge(&self, cwd: &std::path::Path) -> Result<()> {
-        let launch = lania_bridge_host::adaptors::py::launch_spec(cwd)?;
-        self.register_runtime_bridge(
-            RuntimeKind::Python,
-            crate::runtime::bridges::BridgeProgram::new(launch.program, launch.args, launch.dir),
-        )
-    }
-
-    /// 登记内置的 Go bridge（`lan-go-bridge`，§3.4）。
-    ///
-    /// **延迟解析**：登记只记下 cwd 与解析函数，首次真正需要时才会
-    /// 「定位 go + 编译一次 bridge 并缓存」（见 `lania_bridge_host::adaptors::go::ensure_binary`）。
-    /// 这样 Go 项目里执行 `lan env` / `lan add` 不会白白付一次 `go build`。
-    pub fn register_go_bridge(&self, cwd: &std::path::Path) -> Result<()> {
-        self.services
-            .bridges
-            .borrow_mut()
-            .register_deferred(RuntimeKind::Go, cwd, |dir| {
-                let launch = lania_bridge_host::adaptors::go::launch_spec(dir)?;
-                Ok(crate::runtime::bridges::BridgeProgram::new(
-                    launch.program,
-                    launch.args,
-                    launch.dir,
-                ))
-            })
-    }
-
-    /// 登记内置的 Dart bridge（`lan-dart-bridge`，§3.6，同样延迟解析）。
-    pub fn register_dart_bridge(&self, cwd: &std::path::Path) -> Result<()> {
-        self.services
-            .bridges
-            .borrow_mut()
-            .register_deferred(RuntimeKind::Dart, cwd, |dir| {
-                let launch = lania_bridge_host::adaptors::dart::launch_spec(dir)?;
-                Ok(crate::runtime::bridges::BridgeProgram::new(
-                    launch.program,
-                    launch.args,
-                    launch.dir,
-                ))
-            })
-    }
-
-    /// 登记内置的 Rust bridge（`lan-rs-bridge`，§3.5 / B11）。
-    ///
-    /// 与其它 bridge 不同：它**不引入新产物** —— `lan` 二进制自己以 bridge 模式
-    /// （`lan __lania_rs_bridge`）承担协议循环，因此这里就是「自己再起一个自己」。
-    /// 仍然走延迟解析，避免 `lan env` 这类命令白解析一次 `current_exe`。
-    pub fn register_rust_bridge(&self, cwd: &std::path::Path) -> Result<()> {
-        self.services
-            .bridges
-            .borrow_mut()
-            .register_deferred(RuntimeKind::Rust, cwd, |dir| {
-                let launch = lania_bridge_host::adaptors::rust::launch_spec(dir)?;
-                Ok(crate::runtime::bridges::BridgeProgram::new(
-                    launch.program,
-                    launch.args,
-                    launch.dir,
-                ))
-            })
-    }
-
-    /// 该运行时的 bridge 是否可用（用于 `doctor` / 回落决策）。
-    pub fn has_runtime_bridge(&self, kind: RuntimeKind) -> bool {
-        self.services.bridges.borrow().is_registered(kind)
-    }
+    // ── A4（2026-12-20）：1:1 语言 bridge 登记整体清零 ─────────────────────
+    // 原 `bridge(kind)` / `register_runtime_bridge` / `register_{python,go,dart,rust}_bridge`
+    // / `has_runtime_bridge` 已删除：它们只服务 1:1 回落链路（`call_runtime_bridge`
+    // 的 `&NodeBridgeClient` 参数），Hub 单轨后无任何调用方。各语言网关能力由
+    // `lania-bridge-host` 以 Hub 端点身份 attach（provider.rs 的 ensure_language_endpoint），
+    // 不再需要宿主侧登记表。契约 AC-2 已改为「清零」口径（见 contract.md）。
 }
 
 fn configured_logger() -> LoggerService {

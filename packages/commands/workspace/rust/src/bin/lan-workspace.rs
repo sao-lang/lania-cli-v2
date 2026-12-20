@@ -35,13 +35,14 @@ async fn main() -> Result<()> {
     host.initialize().await?;
 
     let cwd = env::current_dir()?;
-    let _ = host
-        .bootstrap_project_extensions_from_cwd_async(cwd.display().to_string())
-        .await?;
-    // 统一登记各语言桥 + 装配 Hub provider + 注入 bridge_slot。
+    // 先装配 Hub provider（动态命令 bootstrap 的 commands.resolveDynamic 走 provider 单轨），
+    // 再 bootstrap 项目扩展；顺序反了会让动态命令解析静默落空（2026-12-20 修正）。
     // include_rust_bridge=true（B11）：lan-workspace 自身兼作 `lan-rs-bridge`
     // （maybe_run_rust_bridge），rust 项目的 lint/build 才能走 clippy/cargo bridge。
     configure_command_bridges(&mut host, &cwd, true).await?;
+    let _ = host
+        .bootstrap_project_extensions_from_cwd_async(cwd.display().to_string())
+        .await?;
 
     // 独立二进制的根 = 转发参数的首个 token（§5.3 C.4：launcher 剥掉 "workspace" 后转发）。
     // `lan workspace dev` 在本进程里是 `lan dev`：JSON 的 command.name 应为 "dev"，

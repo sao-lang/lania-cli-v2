@@ -1,50 +1,19 @@
-//! bridge 请求分发、重试、超时与错误收口逻辑。
+//! bridge 错误提升与日志辅助。
+//!
+//! Hub 单轨化（S1）后：
+//! - 协议级失败由 `BridgeProvider::call_with_policy` 以结构化 `CallError`
+//!   （`code` + `message`）返回，`call_bridge` 在 `bridge_api.rs` 的 `bridge_call_error`
+//!   里统一映射 exit code（`E_TIMEOUT` → `EXIT_TIMEOUT` 124，其余 → `EXIT_RUNTIME_ERROR`）；
+//! - 旧的 `raise_bridge_error` / `BridgeDispatchResult` 只服务 1:1 `BridgeResponse.error`
+//!   与 1:1 `BridgeActiveCall` 句柄，两者在 Hub 路径恒为空，已删除（A3 S1/S3/S6）。
+//!
+//! 这里保留 `CommandExecutionContext::log`：request / event / 长任务各阶段共用。
 
-use anyhow::Result;
 use lania_logger::LogLevel;
-use lania_bridge_host::node_bridge::{BridgeActiveCall, BridgeError, BridgeExchange, BridgeRequest};
 
-use super::super::{
-    context::{CommandExecutionContext, ExecutionError},
-    types::{EXIT_RUNTIME_ERROR, EXIT_TIMEOUT},
-};
-/// 分发结果：长任务会带回活跃句柄，供 response 之后继续消费运行期事件。
-pub(in crate::execution) struct BridgeDispatchResult {
-    pub exchange: BridgeExchange,
-    pub active: Option<BridgeActiveCall>,
-}
+use super::super::context::CommandExecutionContext;
 
 impl<'a> CommandExecutionContext<'a> {
-    pub(in crate::execution) fn raise_bridge_error(
-        &self,
-        request: &BridgeRequest,
-        error: &Option<BridgeError>,
-    ) -> Result<()> {
-        if let Some(error) = error {
-            // 到这里说明“协议层成功返回了 response，但 response 里声明了 error”。
-            let exit_code = if error.code == "E_TIMEOUT" {
-                EXIT_TIMEOUT
-            } else {
-                EXIT_RUNTIME_ERROR
-            };
-            return Err(ExecutionError {
-                exit_code,
-                message: format!(
-                    "bridge error in command_execute phase for handler {} (trace {}), method {}: [{}] {}",
-                    self.command.handler_id,
-                    self.command.trace_id,
-                    request.method,
-                    error.code,
-                    error.message
-                ),
-            }
-            .into());
-        }
-
-        Ok(())
-    }
-
-
     pub(in crate::execution) fn log(
         &self,
         level: LogLevel,

@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
+use lania_bridge_host::node_bridge::NodeBridgeClient;
 use lania_hooks::{
     default_hook_kind, HookBusImpl, HookErrorPolicy, HookInvokerOptions, HookKind, HookRuntime,
 };
 use lania_logger::LoggerService;
-use lania_bridge_host::node_bridge::NodeBridgeClient;
 use serde_json::Value;
 
 use crate::runtime::ProjectExtensionBootstrapSummary;
@@ -17,6 +17,7 @@ use super::super::types::{BridgeHookInvoker, InlineHookInvoker};
 pub(in crate::runtime) fn register_dynamic_target_hooks(
     hooks: &mut HookBusImpl,
     node_bridge: &NodeBridgeClient,
+    bridge_provider: Option<Arc<dyn lania_host_core::BridgeProvider>>,
     logger: &LoggerService,
     cwd: &str,
     handler_id: &str,
@@ -87,6 +88,7 @@ pub(in crate::runtime) fn register_dynamic_target_hooks(
                     hook_key.clone(),
                     Arc::new(InlineHookInvoker {
                         node_bridge: node_bridge.clone(),
+                        bridge_provider: bridge_provider.clone(),
                         logger: logger.clone(),
                         cwd: cwd.to_string(),
                         inline_id,
@@ -137,6 +139,7 @@ pub(in crate::runtime) fn register_dynamic_target_hooks(
                 hook_key.clone(),
                 Arc::new(BridgeHookInvoker {
                     node_bridge: node_bridge.clone(),
+                    bridge_provider: bridge_provider.clone(),
                     logger: logger.clone(),
                     cwd: cwd.to_string(),
                     plugin,

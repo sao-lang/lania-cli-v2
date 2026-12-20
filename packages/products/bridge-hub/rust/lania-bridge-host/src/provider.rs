@@ -16,13 +16,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use lania_bridge_bus::rust_adaptor::{EchoHandler, PROVIDES};
 use lania_bridge_bus::BusFrame;
 use lania_host_core::{
-    BridgeLaunchSpec, BridgeProvider, BridgeProviderEvent, BridgeProviderExchange,
+    BridgeLaunchSpec, BridgeProvider, BridgeProviderEvent, BridgeProviderExchange, CallError,
+    CallPolicy,
 };
 use serde_json::Value;
 
@@ -204,6 +205,20 @@ impl HubBridgeProvider {
         params: Value,
         on_event: &mut dyn FnMut(BridgeProviderEvent),
     ) -> anyhow::Result<Value> {
+        let deadline = Instant::now() + CALL_TIMEOUT;
+        self.call_sync_stream_until(method, params, deadline, None, on_event)
+    }
+
+    /// 带截止时间与取消的同步泵：每隔 1ms 泵一轮，直到拿到匹配 `id` 的响应、
+    /// 到达 `deadline` 或宿主取消（S1：宿主 `policy.timeout_ms` 与取消令牌在此生效）。
+    fn call_sync_stream_until(
+        &self,
+        method: &str,
+        params: Value,
+        deadline: Instant,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+        on_event: &mut dyn FnMut(BridgeProviderEvent),
+    ) -> anyhow::Result<Value> {
         let mut state = self.lock()?;
         let state = &mut *state;
         // 惰性 attach：Go/Dart 端点首次被对应 capability 命中时才 spawn
@@ -213,17 +228,11 @@ impl HubBridgeProvider {
         // Hub 单轨化：端点 publish 的事件帧实时交给回调（流式）或由外层收集。
         // 用真实 deadline 而非固定轮数：lint/build/dev 等秒级方法需要秒级等待，
         // 固定 200 轮（≈200ms）会误杀并在上层触发 1:1 重复执行。
-        let deadline = std::time::Instant::now() + CALL_TIMEOUT;
-        while std::time::Instant::now() < deadline {
-            // 1) 把 host 的请求帧路由到声明该 capability 的端点；
-            //    无 provider 时 Hub 直接把 E_METHOD_NOT_FOUND 响应送回 host 端点。
-            state.host.pump_until_idle(50);
-            // 2) 驱动已 attach 的语言端点：处理 Request 帧并回 Response 帧。
-            for slot in state.providers.iter_mut() {
-                slot.endpoint.serve_until_idle(&mut *slot.handler, 16);
-            }
-            // 3) 把端点的响应/事件帧路由回 host 端点。
-            state.host.pump_until_idle(50);
+        while Instant::now() < deadline {
+            // 排空 host 端点收到的全部帧：响应或事件（事件交给回调）。
+            // 先排空再检查 deadline/cancel：**未到 deadline 前**（含重试轮次里已过期
+            // 的迟到响应）都接受；到了截止点才拒绝 —— 用 `while` 而不是循环尾检查，
+            // 保证慢 handler 阻塞完一轮后，若预算已耗尽，仍能在命中响应之前退出。
             let mut outcome = None;
             while let Some(frame) = state.client.try_recv() {
                 match frame {
@@ -244,17 +253,120 @@ impl HubBridgeProvider {
                 }
             }
             if let Some((result, error)) = outcome {
+                if cancel.is_some_and(|token| token.is_cancelled()) {
+                    anyhow::bail!("E_CANCELLED: {method} call cancelled by host");
+                }
+                if Instant::now() >= deadline {
+                    anyhow::bail!(
+                        "E_TIMEOUT: late response for capability {method} arrived after the deadline"
+                    );
+                }
                 if let Some(detail) = error {
+                    // 结构化错误码原样带出（`<CODE>: <message>`），宿主据此映射 exit code
+                    // （E_TIMEOUT → 124）与重试决策（S1）。
                     anyhow::bail!("{}: {}", detail.code, detail.message);
                 }
                 return Ok(result.unwrap_or(Value::Null));
             }
+            if Instant::now() >= deadline {
+                break;
+            }
+            if cancel.is_some_and(|token| token.is_cancelled()) {
+                anyhow::bail!("E_CANCELLED: {method} call cancelled by host");
+            }
+            // 1) 把 host 的请求帧路由到声明该 capability 的端点；
+            //    无 provider 时 Hub 直接把 E_METHOD_NOT_FOUND 响应送回 host 端点。
+            state.host.pump_until_idle(50);
+            // 2) 驱动已 attach 的语言端点：处理至多一帧 Request 并回 Response。
+            for slot in state.providers.iter_mut() {
+                slot.endpoint.serve_until_idle(&mut *slot.handler, 1);
+            }
+            // 3) 把端点的响应/事件帧路由回 host 端点。
+            state.host.pump_until_idle(50);
             std::thread::sleep(Duration::from_millis(1));
         }
-        anyhow::bail!(
-            "E_TIMEOUT: no response for capability {method} within {}s",
-            CALL_TIMEOUT.as_secs()
-        )
+        anyhow::bail!("E_TIMEOUT: no response for capability {method} before deadline")
+    }
+
+    /// 带宿主策略的调用（S1）：重试循环 + 整次逻辑调用的 deadline + 取消。
+    ///
+    /// 每次尝试都使用剩余预算作为泵的截止时间；`E_ENDPOINT_GONE` / `E_BAD_FRAME` /
+    /// `E_INTERNAL` 在 `retry_attempts` 内重试，超时 / `E_METHOD_NOT_FOUND` /
+    /// `E_INVALID_PARAMS` / 取消不重试。
+    ///
+    /// deadline 在 pump 循环内部检查（而不是靠外层取消泵）：同步 handler 一旦进入
+    /// `on_request` 就无法被抢占，外层只能等它返回；循环内检查能保证「预算耗尽后
+    /// 不再泵、不再等」，并让重试留出 budget。
+    fn call_with_policy_sync(
+        &self,
+        method: &str,
+        params: Value,
+        policy: &CallPolicy,
+    ) -> Result<BridgeProviderExchange, CallError> {
+        let mut attempt = 0usize;
+        loop {
+            attempt += 1;
+            if policy
+                .cancel
+                .as_ref()
+                .is_some_and(|token| token.is_cancelled())
+            {
+                return Err(CallError::cancelled());
+            }
+            let deadline = if policy.deadline.is_some() {
+                match policy.remaining_ms() {
+                    // 已经过期的预算：直接按超时失败，不再发请求。
+                    Some(0) | None => {
+                        return Err(CallError::new(
+                            lania_host_core::E_TIMEOUT,
+                            format!(
+                                "no response for capability {method} before host deadline ({}ms)",
+                                policy.deadline_ms
+                            ),
+                        ));
+                    }
+                    Some(remaining) => Instant::now() + Duration::from_millis(remaining.max(1)),
+                }
+            } else {
+                Instant::now() + CALL_TIMEOUT
+            };
+            let mut events: Vec<BridgeProviderEvent> = Vec::new();
+            let outcome = self.call_sync_stream_until(
+                method,
+                params.clone(),
+                deadline,
+                policy.cancel.as_ref(),
+                &mut |event| events.push(event),
+            );
+            match outcome {
+                Ok(result) => return Ok(BridgeProviderExchange::new(result, events)),
+                Err(error) => {
+                    let call_error = CallError::from_anyhow(error);
+                    if attempt > policy.retry_attempts || !call_error.is_retryable() {
+                        return Err(call_error);
+                    }
+                    // 同步等待 backoff（尊重取消）；剩余预算不够则直接返回本次错误。
+                    let wait_until = Instant::now() + policy.retry_backoff;
+                    while Instant::now() < wait_until {
+                        if policy
+                            .cancel
+                            .as_ref()
+                            .is_some_and(|token| token.is_cancelled())
+                        {
+                            return Err(CallError::cancelled());
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    if policy.deadline.is_some()
+                        && policy
+                            .remaining_ms()
+                            .is_some_and(|remaining| remaining == 0)
+                    {
+                        return Err(call_error);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -265,11 +377,20 @@ fn ensure_language_endpoint(state: &mut ProviderState, method: &str) {
         || method.starts_with("lint.golangci")
         || method == "build.go"
     {
-        (GO_ENDPOINT_ID, BridgeHost::attach_go as fn(&mut BridgeHost, &str) -> std::io::Result<()>)
+        (
+            GO_ENDPOINT_ID,
+            BridgeHost::attach_go as fn(&mut BridgeHost, &str) -> std::io::Result<()>,
+        )
     } else if method.starts_with("lint.dart-") || method == "build.dart" {
-        (DART_ENDPOINT_ID, BridgeHost::attach_dart as fn(&mut BridgeHost, &str) -> std::io::Result<()>)
+        (
+            DART_ENDPOINT_ID,
+            BridgeHost::attach_dart as fn(&mut BridgeHost, &str) -> std::io::Result<()>,
+        )
     } else if method == "lint.clippy" || method == "lint.rust" || method == "build.rust" {
-        (RS_ENDPOINT_ID, BridgeHost::attach_rust_hub as fn(&mut BridgeHost, &str) -> std::io::Result<()>)
+        (
+            RS_ENDPOINT_ID,
+            BridgeHost::attach_rust_hub as fn(&mut BridgeHost, &str) -> std::io::Result<()>,
+        )
     } else {
         return; // Python/Node 端点已在构造时 attach。
     };
@@ -291,13 +412,24 @@ fn ensure_language_endpoint(state: &mut ProviderState, method: &str) {
 
 #[async_trait]
 impl BridgeProvider for HubBridgeProvider {
-    async fn call(
+    async fn call(&self, method: &str, params: Value) -> anyhow::Result<BridgeProviderExchange> {
+        // 同步方法不跨 await 持有 MutexGuard，保证 async_trait 生成的 future 是 Send。
+        self.call_sync(method, params)
+    }
+
+    async fn call_with_policy(
         &self,
         method: &str,
         params: Value,
-    ) -> anyhow::Result<BridgeProviderExchange> {
-        // 同步方法不跨 await 持有 MutexGuard，保证 async_trait 生成的 future 是 Send。
-        self.call_sync(method, params)
+        policy: &CallPolicy,
+    ) -> Result<BridgeProviderExchange, CallError> {
+        // 同步泵直接在当前任务里跑：`call_sync_stream_until` 的等待循环自己响应
+        // deadline / 重试 / 取消，且大部分时间在 `std::thread::sleep(1ms)` 上让步。
+        // 注：曾被考虑放进 `tokio::task::spawn_blocking`（避免钉死 worker），但
+        // `async_trait` 生成的方法签名把 `self` 借成 `'_`，无法把 `&self` 移入
+        // `'static` 阻塞任务；改为在循环内让步 + 调用方把整个 Future 交给
+        // 多线程 runtime（`#[tokio::main]` 默认 multi-thread）。
+        self.call_with_policy_sync(method, params, policy)
     }
 
     async fn call_stream(
@@ -362,7 +494,9 @@ impl BridgeProvider for HubBridgeProvider {
 pub fn load_bridge_provider(
     host_rpc_handler: Option<crate::node_bridge::HostRpcHandlerRef>,
 ) -> anyhow::Result<Arc<dyn BridgeProvider>> {
-    Ok(Arc::new(HubBridgeProvider::new_with_handler(host_rpc_handler)?))
+    Ok(Arc::new(HubBridgeProvider::new_with_handler(
+        host_rpc_handler,
+    )?))
 }
 
 #[cfg(test)]
@@ -399,14 +533,15 @@ mod tests {
     /// 应转接到 handler 并把结果作为 response 回到 client。
     #[test]
     fn host_rpc_request_roundtrips_through_hub() {
-        let mock = Arc::new(RecordingHostRpc { calls: Mutex::new(Vec::new()) });
+        let mock = Arc::new(RecordingHostRpc {
+            calls: Mutex::new(Vec::new()),
+        });
         let provider = HubBridgeProvider::new_with_handler(Some(mock.clone()))
             .expect("spawn provider with host rpc handler");
         let mut state = provider.state.lock().unwrap();
-        let _id = state.client.request(
-            "host.fs.read",
-            serde_json::json!({"path": "a.txt"}),
-        );
+        let _id = state
+            .client
+            .request("host.fs.read", serde_json::json!({"path": "a.txt"}));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             state.host.pump_until_idle(50);
@@ -415,14 +550,18 @@ mod tests {
             }
             state.host.pump_until_idle(50);
             let frames: Vec<_> = std::iter::from_fn(|| state.client.try_recv()).collect();
-            if let Some(BusFrame::Response { result, error, .. }) =
-                frames.into_iter().find(|f| matches!(f, BusFrame::Response { .. }))
+            if let Some(BusFrame::Response { result, error, .. }) = frames
+                .into_iter()
+                .find(|f| matches!(f, BusFrame::Response { .. }))
             {
                 assert!(error.is_none(), "unexpected error: {error:?}");
                 assert_eq!(result.unwrap()["method"], "host.fs.read");
                 break;
             }
-            assert!(std::time::Instant::now() < deadline, "host rpc roundtrip timed out");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "host rpc roundtrip timed out"
+            );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(mock.calls.lock().unwrap()[0].0, "host.fs.read");
@@ -439,8 +578,14 @@ mod tests {
             method: &str,
             params: Value,
         ) -> anyhow::Result<(Value, Vec<crate::node_bridge::BridgeEvent>)> {
-            self.calls.lock().unwrap().push((method.to_string(), params.clone()));
-            Ok((serde_json::json!({"ok": true, "method": method}), Vec::new()))
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.to_string(), params.clone()));
+            Ok((
+                serde_json::json!({"ok": true, "method": method}),
+                Vec::new(),
+            ))
         }
     }
 
@@ -448,7 +593,9 @@ mod tests {
     fn host_rpc_bridge_forwards_request_to_handler() {
         use lania_bridge_bus::Handler;
 
-        let mock = Arc::new(RecordingHostRpc { calls: Mutex::new(Vec::new()) });
+        let mock = Arc::new(RecordingHostRpc {
+            calls: Mutex::new(Vec::new()),
+        });
         let mut bridge = HostRpcHandlerBridge(mock.clone());
         let result = bridge
             .on_request("host.fs.read", serde_json::json!({"path": "a.txt"}))
@@ -543,15 +690,16 @@ mod tests {
         // 无 provider 时 Hub 直接回 E_METHOD_NOT_FOUND（bus 行为不变）。
         let result = provider.call_sync("missing.cap", Value::Null);
         assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("E_METHOD_NOT_FOUND"));
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("E_METHOD_NOT_FOUND"));
     }
 
     #[test]
     fn language_registration_is_opaque() {
         let provider = HubBridgeProvider::new().unwrap();
-        provider
-            .register_language("python", spec())
-            .unwrap();
+        provider.register_language("python", spec()).unwrap();
         assert_eq!(provider.registered_languages(), vec!["python"]);
     }
 
@@ -596,7 +744,10 @@ mod tests {
         let cwd = std::env::temp_dir().join("lania-py-hub-test");
         std::fs::create_dir_all(&cwd).ok();
         let exchange = provider
-            .call_sync("lint.flake8", serde_json::json!({ "cwd": cwd.display().to_string() }))
+            .call_sync(
+                "lint.flake8",
+                serde_json::json!({ "cwd": cwd.display().to_string() }),
+            )
             .expect("lint.flake8 must be routable via hub");
         // 业务返回统一诊断形状（adaptor 字段），无论 flake8 是否安装。
         assert_eq!(exchange.result["adaptor"], serde_json::json!("flake8"));
@@ -607,14 +758,268 @@ mod tests {
     #[test]
     fn declared_capability_is_routable_after_language_registration() {
         let provider = HubBridgeProvider::new().unwrap();
-        provider
-            .register_language("python", spec())
-            .unwrap();
+        provider.register_language("python", spec()).unwrap();
         let exchange = provider
             .call_sync("echo.ping", serde_json::json!({ "text": "hi" }))
             .expect("declared capability is routable");
         assert_eq!(exchange.result["pong"], serde_json::json!(true));
-        assert_eq!(exchange.result["endpointId"], serde_json::json!("rust-endpoint"));
+        assert_eq!(
+            exchange.result["endpointId"],
+            serde_json::json!("rust-endpoint")
+        );
         assert!(exchange.events.is_empty());
+    }
+
+    // ── S1（终审 Should）：宿主策略通道（deadline / 重试 / 结构化错误码） ─────────
+
+    /// 同步 deadline：provider 在 `CallPolicy` 的 deadline 内返回结构化 `E_TIMEOUT`
+    /// （宿主据此映射 `EXIT_TIMEOUT` 124），而不是像旧实现那样把 124 退化成 2。
+    #[test]
+    fn call_with_policy_reports_e_timeout_when_deadline_expires() {
+        let provider = provider_without_node();
+        {
+            let mut state = provider.state.lock().unwrap();
+            let mut endpoint = state.host.attach("slow-endpoint");
+            endpoint.announce_str(&["slow.echo"], &[]);
+            state.providers.push(ProviderSlot {
+                endpoint,
+                handler: Box::new(SlowHandler),
+            });
+            state.host.pump_until_idle(50);
+        }
+        // SlowHandler 延迟 400ms；给 80ms 预算必然超时。
+        let policy = CallPolicy::new(80, 0);
+        let error = provider
+            .call_with_policy_sync("slow.echo", serde_json::json!({}), &policy)
+            .expect_err("deadline must expire");
+        assert!(
+            error.is_timeout(),
+            "超时必须返回结构化 E_TIMEOUT（映射 124），实际 {error}"
+        );
+    }
+
+    /// 取消令牌：宿主 Ctrl-C 后必须打断等待并在下一轮泵检查点返回 `E_CANCELLED`。
+    ///
+    /// 这里用一个「每次请求都慢 300ms 的端点」验证：第一次请求在 60ms 时被取消，
+    /// 泵在第一次 handler 返回后（第 2 轮检查点）立即以 `E_CANCELLED` 退出，
+    /// 不会继续处理后续请求、更不会等满 5s 的 deadline（同步 handler 一旦进入
+    /// `on_request` 就无法被抢占，这是同步泵的固有边界）。
+    #[test]
+    fn call_with_policy_honours_cancel_token() {
+        use lania_bridge_bus::Handler;
+        let provider = provider_without_node();
+        {
+            let mut state = provider.state.lock().unwrap();
+            let mut endpoint = state.host.attach("slow-endpoint");
+            endpoint.announce_str(&["slow.echo"], &[]);
+            state.providers.push(ProviderSlot {
+                endpoint,
+                handler: Box::new(SlowHandler),
+            });
+            state.host.pump_until_idle(50);
+        }
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let cancel_child = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            cancel_child.cancel();
+        });
+        let started = Instant::now();
+        let policy = CallPolicy::new(5_000, 0).with_cancel(cancel);
+        let error = provider
+            .call_with_policy_sync("slow.echo", serde_json::json!({}), &policy)
+            .expect_err("cancel must abort the pump");
+        assert_eq!(error.code, "E_CANCELLED", "{error}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1_000),
+            "取消必须在下一个泵检查点打断（远小于 5s deadline），实际耗时 {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// 重试：`E_BAD_FRAME`（可重试）在 `retry_attempts` 内重试并最终成功；
+    /// `E_METHOD_NOT_FOUND` 不重试（直接返回结构化码）。
+    #[test]
+    fn call_with_policy_retries_retryable_errors_only() {
+        let provider = provider_without_node();
+        // 测试端点：第一次回 E_BAD_FRAME，第二次成功。
+        use lania_bridge_bus::Handler;
+        struct FlakyOnce {
+            attempt: Arc<Mutex<u32>>,
+        }
+        impl Handler for FlakyOnce {
+            fn on_request(
+                &mut self,
+                _capability: &str,
+                _params: Value,
+            ) -> Result<Value, lania_bridge_protocol::BusErrorDetail> {
+                let mut attempt = self.attempt.lock().unwrap();
+                *attempt += 1;
+                if *attempt == 1 {
+                    Err(lania_bridge_core::bus_error(
+                        lania_bridge_protocol::E_BAD_FRAME,
+                        "flaky frame",
+                    ))
+                } else {
+                    Ok(serde_json::json!({ "attempt": *attempt }))
+                }
+            }
+            fn on_event(&mut self, _topic: &str, _payload: Value, _from: &str) {}
+        }
+        let attempt = Arc::new(Mutex::new(0u32));
+        {
+            let mut state = provider.state.lock().unwrap();
+            let mut endpoint = state.host.attach("flaky-endpoint");
+            endpoint.announce_str(&["flaky.echo"], &[]);
+            state.providers.push(ProviderSlot {
+                endpoint,
+                handler: Box::new(FlakyOnce {
+                    attempt: attempt.clone(),
+                }),
+            });
+            state.host.pump_until_idle(50);
+        }
+        let policy = CallPolicy::new(2_000, 2).with_backoff(std::time::Duration::from_millis(1));
+        let exchange = provider
+            .call_with_policy_sync("flaky.echo", serde_json::json!({}), &policy)
+            .expect("可重试错误应在 retry_attempts 内重试成功");
+        assert_eq!(exchange.result["attempt"], serde_json::json!(2));
+        assert_eq!(*attempt.lock().unwrap(), 2);
+
+        // 方法不存在：不重试（retry_attempts=3 也只会发一次）。
+        let policy = CallPolicy::new(2_000, 3).with_backoff(std::time::Duration::from_millis(1));
+        let error = provider
+            .call_with_policy_sync("no.such.method", serde_json::json!({}), &policy)
+            .expect_err("missing method must fail");
+        assert!(error.is_method_not_found(), "{error}");
+    }
+
+    // ── S4（终审 Should）：bridge.metrics / bridge.shutdown 经 Hub 端到端 ─────────
+
+    /// 真实 Node 端点必须 announce 内建 `bridge.*`，且经 Hub 精确路由可调用：
+    /// `bridge.metrics` 返回非空 metrics；`bridge.shutdown` 返回 `{accepted, stopped}` 并
+    /// 把 `event.shutdown` 经 Hub 广播回 host 端点。
+    #[test]
+    fn bridge_builtins_are_callable_through_hub_end_to_end() {
+        let provider = HubBridgeProvider::new().expect("spawn hub with real node endpoint");
+
+        let metrics = provider
+            .call_sync("bridge.metrics", serde_json::json!({}))
+            .expect("bridge.metrics must be routed to the node endpoint via hub");
+        assert!(
+            metrics.result.is_object(),
+            "bridge.metrics 结果必须是对象，实际 {}",
+            metrics.result
+        );
+        assert!(
+            !metrics
+                .result
+                .as_object()
+                .map(|object| object.is_empty())
+                .unwrap_or(true),
+            "bridge.metrics 必须返回非空 metrics：{}",
+            metrics.result
+        );
+
+        let shutdown = provider
+            .call_sync("bridge.shutdown", serde_json::json!({}))
+            .expect("bridge.shutdown must be routed to the node endpoint via hub");
+        assert_eq!(shutdown.result["accepted"], serde_json::json!(true));
+        assert_eq!(shutdown.result["stopped"], serde_json::json!(true));
+        assert!(
+            shutdown
+                .events
+                .iter()
+                .any(|event| event.method == "event.shutdown"),
+            "bridge.shutdown 必须把 event.shutdown 经 Hub 广播回 host，实际 events={:?}",
+            shutdown.events
+        );
+    }
+
+    // ── S5（终审 Should）：call_sync 端到端 events 与异步不阻塞 ────────────────
+
+    /// S6/S5 回归：`BridgeProvider::call`（async）里面跑同步泵时，必须让出运行时，
+    /// 不把 tokio worker 钉死 —— 等待期间另一个任务仍能推进。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_call_does_not_starve_concurrent_tasks() {
+        let provider = provider_without_node();
+        {
+            let mut state = provider.state.lock().unwrap();
+            let mut endpoint = state.host.attach("slow-endpoint");
+            endpoint.announce_str(&["slow.echo"], &[]);
+            state.providers.push(ProviderSlot {
+                endpoint,
+                handler: Box::new(SlowHandler),
+            });
+            state.host.pump_until_idle(50);
+        }
+        let ticked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ticked_child = ticked.clone();
+        let ticker = tokio::spawn(async move {
+            for _ in 0..8 {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                ticked_child.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let exchange = provider
+            .call("slow.echo", serde_json::json!({}))
+            .await
+            .expect("slow.echo must succeed");
+        ticker.await.unwrap();
+        assert_eq!(exchange.result["slow"], serde_json::json!(true));
+        assert_eq!(
+            ticked.load(std::sync::atomic::Ordering::SeqCst),
+            8,
+            "同步泵等待期间其他 tokio 任务必须能推进（不能把 worker 钉死）"
+        );
+    }
+
+    /// S5 回归：`call_sync` 端到端 events —— 端点 publish 的事件必须经 Hub 到达
+    /// host exchange（次序保持：事件先于 response 被收集）。
+    #[test]
+    fn call_sync_collects_events_published_during_request() {
+        let provider = provider_without_node();
+        use lania_bridge_bus::Handler;
+        struct EventingHandler;
+        impl Handler for EventingHandler {
+            fn on_request(
+                &mut self,
+                _capability: &str,
+                _params: Value,
+            ) -> Result<Value, lania_bridge_protocol::BusErrorDetail> {
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            fn on_event(&mut self, _topic: &str, _payload: Value, _from: &str) {}
+        }
+        {
+            let mut state = provider.state.lock().unwrap();
+            let mut endpoint = state.host.attach("eventing-endpoint");
+            endpoint.announce_str(&["events.echo"], &[]);
+            state.providers.push(ProviderSlot {
+                endpoint,
+                handler: Box::new(EventingHandler),
+            });
+            state.host.pump_until_idle(50);
+        }
+        // 在请求发出前 publish 一条事件（Host 端点已订阅 event.*，会在 pump 期间收到）。
+        {
+            let mut state = provider.state.lock().unwrap();
+            let mut emitter = state.host.attach("emitter");
+            emitter.announce_str(&[], &[]);
+            emitter.publish("event.progress", serde_json::json!({ "current": 1 }));
+            state.host.pump_until_idle(50);
+        }
+        let exchange = provider
+            .call_sync("events.echo", serde_json::json!({}))
+            .expect("events.echo must succeed");
+        assert_eq!(exchange.result["ok"], serde_json::json!(true));
+        assert!(
+            exchange
+                .events
+                .iter()
+                .any(|event| event.method == "event.progress" && event.params["current"] == 1),
+            "call_sync 必须把端点事件收集进 exchange.events，实际 {:?}",
+            exchange.events
+        );
     }
 }

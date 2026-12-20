@@ -1,9 +1,9 @@
 //! bridge events 到宿主副作用的映射逻辑。
 
-use lania_logger::LogLevel;
 use lania_bridge_host::node_bridge::{
     BridgeEvent, BridgeEventMethod, BridgeExchange, BridgeRequest, DiagChannel,
 };
+use lania_logger::LogLevel;
 
 use super::super::context::CommandExecutionContext;
 

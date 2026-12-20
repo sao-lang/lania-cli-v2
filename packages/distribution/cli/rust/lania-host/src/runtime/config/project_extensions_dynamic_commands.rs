@@ -28,33 +28,31 @@ pub(super) async fn bootstrap_dynamic_commands(
 ) -> Result<()> {
     // 动态命令解析由 node bridge 负责，因为 schema、插件声明和 node 侧工具能力
     // 都集中在那里。Rust host 这里只发送运行时上下文，等待 bridge 返回标准化结果。
-    let exchange = host
-        .services
-        .node_bridge
-        .call_async(host.services.node_bridge.request(
-            "commands.resolveDynamic",
-            json!({
-                "cwd": cwd,
-                "workspaceRoot": cwd,
-                "productRoot": product_root.cloned().unwrap_or_else(|| cwd.to_string()),
-                "runtimeMode": if is_installed_mode { "installed" } else { "development" }
-            }),
-        ))
-        .await?;
-    if let Some(error) = exchange.response.error {
-        return Err(anyhow!(
-            "commands.resolveDynamic failed: [{}] {}",
-            error.code,
-            error.message
-        ));
-    }
+    // Hub 单轨（A4）：`commands.resolveDynamic` 经 Hub provider 精确路由到 Node 端点。
+    // 注意：调用方必须先 `configure_command_bridges`（装配 provider）再 bootstrap——
+    // 否则这里 `bridge_provider()` 为 None，动态命令解析会被静默跳过（2026-12-20 回归：
+    // `lan-runtime --resolve ops` 恒 found:false）。无 provider 时这里按「没有动态命令」
+    // 返回，不阻断命令（纯 Rust 的 env/config 等命令不走这条链）。
+    let Some(provider) = host.bridge_provider() else {
+        return Ok(());
+    };
+    let request = host.services.node_bridge.request(
+        "commands.resolveDynamic",
+        json!({
+            "cwd": cwd,
+            "workspaceRoot": cwd,
+            "productRoot": product_root.cloned().unwrap_or_else(|| cwd.to_string()),
+            "runtimeMode": if is_installed_mode { "installed" } else { "development" }
+        }),
+    );
+    let exchange = provider
+        .call(&request.method, request.params)
+        .await
+        .map_err(|error| anyhow!("commands.resolveDynamic failed: {error}"))?;
 
     // bridge 成功返回后，将 JSON payload 反序列化为结构化的动态命令结果。
     // summary 中的统计字段在这里一次性更新，便于上层输出 bootstrap 摘要。
-    let payload = exchange
-        .response
-        .result
-        .ok_or_else(|| anyhow!("commands.resolveDynamic returned no payload"))?;
+    let payload = exchange.result;
     let resolved: ResolvedDynamicCommands = serde_json::from_value(payload)?;
     summary.dynamic_commands = resolved.commands.len();
     summary.dynamic_handlers = resolved.handlers.len();
@@ -82,10 +80,14 @@ pub(super) async fn bootstrap_dynamic_commands(
     for handler in resolved.handlers {
         // 动态命令 target 自身可能附带 hook 定义，这里先把 target hooks 绑定到运行时，
         // 这样真正执行命令时，生命周期 hook 已经可以正常触发。
+        // provider 在进循环前 clone 出来（`Arc::get_mut(&mut host.state.hooks)` 与
+        // `host.bridge_provider()` 的借用路径不同，借用检查不区分字段）。
+        let bridge_provider = host.bridge_provider();
         register_dynamic_target_hooks(
             Arc::get_mut(&mut host.state.hooks)
                 .expect("hooks must be uniquely held during extension bootstrap"),
             &host.services.node_bridge,
+            bridge_provider,
             &host.services.logger,
             cwd,
             &handler.handler_id,

@@ -8,9 +8,11 @@
 //! 这样动态命令执行、动态 hook 调用和项目扩展 bootstrap 可以共享同一套类型，
 //! 但彼此不会为了拿结构体定义而反向依赖对方的实现模块。
 
+use std::sync::Arc;
+
+use lania_bridge_host::node_bridge::NodeBridgeClient;
 use lania_command::CommandSpec;
 use lania_logger::LoggerService;
-use lania_bridge_host::node_bridge::NodeBridgeClient;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -45,7 +47,10 @@ pub(in crate::runtime) struct BridgeCommandHandler {
 // 插件型 hook invoker：最终会转发到 `hooks.invoke`，
 // 由 Node bridge 决定具体插件和 handler 如何执行。
 pub(in crate::runtime) struct BridgeHookInvoker {
+    /// 纯请求构造工厂（`NodeBridgeClient` 不再发起 1:1 调用）。
     pub(in crate::runtime) node_bridge: NodeBridgeClient,
+    /// Hub 桥接 provider（唯一执行路径；未注入时 invoke 返回错误）。
+    pub(in crate::runtime) bridge_provider: Option<Arc<dyn lania_host_core::BridgeProvider>>,
     pub(in crate::runtime) logger: LoggerService,
     pub(in crate::runtime) cwd: String,
     pub(in crate::runtime) plugin: String,
@@ -56,7 +61,10 @@ pub(in crate::runtime) struct BridgeHookInvoker {
 // inline 型 hook invoker：最终会转发到 `hooks.invokeInline`，
 // 用于执行直接挂在动态命令 target/config 中的内联 hook 逻辑。
 pub(in crate::runtime) struct InlineHookInvoker {
+    /// 纯请求构造工厂（`NodeBridgeClient` 不再发起 1:1 调用）。
     pub(in crate::runtime) node_bridge: NodeBridgeClient,
+    /// Hub 桥接 provider（唯一执行路径；未注入时 invoke 返回错误）。
+    pub(in crate::runtime) bridge_provider: Option<Arc<dyn lania_host_core::BridgeProvider>>,
     pub(in crate::runtime) logger: LoggerService,
     pub(in crate::runtime) cwd: String,
     pub(in crate::runtime) inline_id: String,

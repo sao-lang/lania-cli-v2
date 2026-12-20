@@ -30,3 +30,6 @@ lania-go-bridge = { path = "../../adaptors/go/lania-go-bridge" }
 lania-dart-bridge = { path = "../../adaptors/dart/lania-dart-bridge" }
 lania-rs-bridge = { path = "../../adaptors/rust/lania-rs-bridge" }
 serde_json.workspace = true
+# `call_with_policy` 的取消令牌（S1：宿主 Ctrl-C 打断泵的等待）与 `spawn_blocking`。
+tokio.workspace = true
+tokio-util.workspace = true

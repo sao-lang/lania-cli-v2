@@ -74,6 +74,11 @@ impl NodeBridgeClient {
         // - Rust 不直接解释 JS/TS
         // - Node bridge 作为独立进程，负责加载 JS 生态能力
         let mut child = Command::new(&spec.program)
+            // Node 22+/26 上 `tsx` 的 `module.register()` 会打印 DEP0205 DeprecationWarning 到
+            // stderr；launcher 把 stderr 原样透传，任何 `lan` 命令的 stderr 都会出现这行噪声
+            // （e2e 断言 `stderr.trim().is_empty()` 因此失败）。--no-deprecation 只关闭
+            // 弃用警告提示，不影响其他行为。
+            .arg("--no-deprecation")
             .args(&spec.args)
             .current_dir(&spec.package_dir)
             .stdin(Stdio::piped())

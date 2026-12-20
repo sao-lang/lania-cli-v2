@@ -44,11 +44,12 @@ async fn main() -> Result<()> {
     host.initialize().await?;
 
     let cwd = env::current_dir()?;
+    // 先装配 Hub provider（动态命令 bootstrap 的 commands.resolveDynamic 走 provider 单轨），
+    // 再 bootstrap 项目扩展；顺序反了会让动态命令解析静默落空（2026-12-20 修正）。
+    configure_command_bridges(&mut host, &cwd, false).await?;
     let _ = host
         .bootstrap_project_extensions_from_cwd_async(cwd.display().to_string())
         .await?;
-    // 统一登记各语言桥 + 装配 Hub provider + 注入 bridge_slot。
-    configure_command_bridges(&mut host, &cwd, false).await?;
 
     let code = run_single_command(&mut host, spec(), forwarded).await?;
     host.shutdown_async().await?;

@@ -99,8 +99,23 @@ fn generates_incrementing_request_ids() {
     let first = client.ping_request();
     let second = client.compiler_stop_request();
 
-    assert_eq!(first.id, "req-1");
-    assert_eq!(second.id, "req-2");
+    // 请求 id 来自协议层的**进程级全局计数器**（`BridgeRequest::new` 的原子序号）：
+    // 其他并行测试也会分配 id，所以不能断言「第一个是 req-1」，只能断言严格递增。
+    let first_seq: u64 = first
+        .id
+        .strip_prefix("req-")
+        .and_then(|value| value.parse().ok())
+        .expect("req-N 形态");
+    let second_seq: u64 = second
+        .id
+        .strip_prefix("req-")
+        .and_then(|value| value.parse().ok())
+        .expect("req-N 形态");
+    assert_eq!(
+        second_seq,
+        first_seq + 1,
+        "同一客户端连续请求 id 必须递增 1"
+    );
 }
 
 /// 任意程序只要说同一套 jsonl 协议，就能被当作 bridge 使用 —— 这是多运行时的前提。

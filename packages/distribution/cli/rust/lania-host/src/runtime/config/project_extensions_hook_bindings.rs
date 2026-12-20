@@ -26,6 +26,9 @@ pub(super) async fn bootstrap_project_hook_bindings(
     snapshot: &lania_config::LanConfigSnapshot,
     summary: &mut ProjectExtensionBootstrapSummary,
 ) {
+    // Hub provider 在循环开始前取出（`Arc::get_mut(&mut host.state.hooks)` 与
+    // `host.bridge_provider()` 是分开的字段，但借用检查不区分字段路径 —— 先 clone 出来）。
+    let bridge_provider = host.bridge_provider();
     for (hook_key, bindings) in &snapshot.hooks {
         // 非内置 hook key 直接跳过，但保留 warning，避免因为拼写错误或未来字段
         // 造成“看似配置成功，实际完全没生效”的隐式失败。
@@ -82,6 +85,7 @@ pub(super) async fn bootstrap_project_hook_bindings(
                         hook_key.clone(),
                         Arc::new(InlineHookInvoker {
                             node_bridge: host.services.node_bridge.clone(),
+                            bridge_provider: bridge_provider.clone(),
                             logger: host.services.logger.clone(),
                             cwd: cwd.to_string(),
                             inline_id,
@@ -117,6 +121,7 @@ pub(super) async fn bootstrap_project_hook_bindings(
                     hook_key.clone(),
                     Arc::new(BridgeHookInvoker {
                         node_bridge: host.services.node_bridge.clone(),
+                        bridge_provider: bridge_provider.clone(),
                         logger: host.services.logger.clone(),
                         cwd: cwd.to_string(),
                         plugin,

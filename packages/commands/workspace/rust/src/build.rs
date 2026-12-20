@@ -117,12 +117,9 @@ async fn run_runtime_build(ctx: &CommandExecutionContext<'_>) -> Result<Option<C
     else {
         return Ok(None);
     };
-    // 延迟解析的 bridge（Go 首次使用会编译一次）也可能在这里失败。
-    let Ok(client) = ctx.bridge(kind) else {
-        return Ok(None);
-    };
-
-    let request = client.request(
+    // 请求对象只由 RequestFactory 构造（Hub 单轨：A4 清零后不再有按运行时的 1:1 客户端）。
+    let factory = ctx.request_factory();
+    let request = factory.request(
         format!("build.{}", kind.id()),
         serde_json::json!({
             "cwd": cwd,
@@ -134,7 +131,7 @@ async fn run_runtime_build(ctx: &CommandExecutionContext<'_>) -> Result<Option<C
     );
     // 保留一份原始请求，输出层会把它连同结果一起序列化。
     let executed = request.clone();
-    match ctx.call_runtime_bridge(&client, request).await {
+    match ctx.call_runtime_bridge(request).await {
         Ok(exchange) => {
             let result = exchange.response.result.clone();
             let exit_code = resolve_build_exit_code(result.as_ref());

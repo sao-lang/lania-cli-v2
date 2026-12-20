@@ -12,6 +12,7 @@
 //! - “命令元信息”和“基础设施依赖”被清晰地收口在同一个入口里
 
 use anyhow::{anyhow, Result};
+use lania_bridge_host::node_bridge::NodeBridgeClient;
 use lania_command::CommandContext;
 use lania_config::LanConfigSnapshot;
 use lania_exec::ExecService;
@@ -19,7 +20,6 @@ use lania_fs::FsService;
 use lania_git::GitService;
 use lania_hooks::HookRuntime;
 use lania_logger::LoggerService;
-use lania_bridge_host::node_bridge::NodeBridgeClient;
 use lania_pm::PackageManagerService;
 use lania_progress::ProgressService;
 use lania_prompt::PromptService;
@@ -29,10 +29,7 @@ use lania_workflows::{WorkflowExecution, WorkflowServices};
 use serde::Serialize;
 use std::{env, future::Future, pin::Pin, sync::Arc};
 
-use crate::{
-    runtime::bridges::SharedBridgeRegistry, BridgeProvider, CapabilityName, CapabilityResolver,
-    RuntimeKind,
-};
+use crate::{BridgeProvider, CapabilityName, CapabilityResolver, RuntimeKind};
 
 use super::types::EXIT_RUNTIME_ERROR;
 
@@ -52,10 +49,9 @@ pub struct HostExecutionServices<'a> {
     pub git: &'a GitService,
     pub package_manager: &'a PackageManagerService,
     pub runtime: &'a RuntimeService,
+    /// 请求构造工厂（`RequestFactory`）形态的 node bridge 句柄；不发起 1:1 调用。
     pub node_bridge: &'a NodeBridgeClient,
-    /// 其他运行时的 bridge 注册表（`None` 时只能走 JS 簇 / 回落）。
-    pub bridges: Option<&'a SharedBridgeRegistry>,
-    /// 新总线注入槽（`bridge_slot` 已 attach 时优先走它，否则回落 1:1 客户端）。
+    /// Hub 桥接 provider（唯一执行路径；未注入时 bridge 调用直接失败，无 1:1 回落）。
     pub bridge_provider: Option<Arc<dyn BridgeProvider>>,
     pub hooks: Arc<dyn HookRuntime>,
     pub project_config: Option<LanConfigSnapshot>,
@@ -82,9 +78,8 @@ pub struct CommandExecutionContext<'a> {
     pub(super) package_manager: &'a PackageManagerService,
     pub(super) runtime: &'a RuntimeService,
     pub(super) node_bridge: &'a NodeBridgeClient,
-    pub(super) bridges: Option<&'a SharedBridgeRegistry>,
-    /// 注入的 BridgeProvider；`call_bridge` 优先走它，未注入或未声明该 capability
-    /// 时回落到 `node_bridge` 的 1:1 链路（兼容层，保证行为不退化）。
+    /// 注入的 BridgeProvider：`call_bridge` / `call_runtime_bridge` / 长任务停止的
+    /// 唯一执行路径（Hub 单轨；未注入即失败，不存在 1:1 回落）。
     pub(super) bridge_provider: Option<Arc<dyn BridgeProvider>>,
     // `hooks` 使用 `Arc<dyn HookRuntime>` 而不是 `&dyn HookRuntime`：
     // - workflow / task 往往会跨异步边界、跨闭包 move；
@@ -161,7 +156,6 @@ impl<'a> CommandExecutionContext<'a> {
             package_manager: services.package_manager,
             runtime: services.runtime,
             node_bridge: services.node_bridge,
-            bridges: services.bridges,
             bridge_provider: services.bridge_provider,
             policy: ExecutionPolicy::from_env(services.node_bridge),
             hooks: services.hooks,
@@ -240,35 +234,28 @@ impl<'a> CommandExecutionContext<'a> {
         self.node_bridge
     }
 
-    /// 已注入的新总线 provider（未注入时为 `None`，即纯 1:1 回落）。
+    /// 已注入的 Hub provider（未注入时为 `None`：bridge 调用直接失败，无 1:1 回落）。
     pub fn bridge_provider(&self) -> Option<&Arc<dyn BridgeProvider>> {
         self.bridge_provider.as_ref()
     }
 
-    /// 按运行时取得 1:1 bridge 客户端（JS 簇恒返回共享 node bridge）。
-    /// 这是新总线未命中时的回落链路（§5.3）；provider 优先是在 `call_bridge`
-    /// 的执行分发处判断的，不在本方法里改变返回类型。
-    pub fn bridge(&self, kind: RuntimeKind) -> Result<NodeBridgeClient> {
-        if kind.is_js_cluster() {
-            return Ok(self.node_bridge.clone());
-        }
-        let Some(bridges) = self.bridges else {
-            return Err(anyhow!(
-                "no runtime bridge registry available for `{}`",
-                kind.id()
-            ));
-        };
-        bridges.borrow().client_for(kind, self.node_bridge)
-    }
-
-    /// 该运行时的 bridge 是否可用（不启动进程）。
+    /// 该运行时是否有可用的 Hub 语言端点（不启动进程、不发起 1:1 调用）。
+    ///
+    /// A4 清零后宿主侧不再持有按运行时的 1:1 登记表；这里只回答一个静态问题：
+    /// 「这个运行时的 lint/build 能力是否由 Hub 端点承载」。Node/Bun/Deno（JS 簇）恒为真
+    /// （Node 端点常驻）；其余语言看 Hub provider 是否已声明对应语言能力
+    /// （Go/Dart/Rust 端点由 provider 按 capability 前缀惰性 attach；Python 在 provider
+    /// 构造时 attach）。
     pub fn has_bridge(&self, kind: RuntimeKind) -> bool {
         if kind.is_js_cluster() {
             return true;
         }
-        self.bridges
-            .map(|bridges| bridges.borrow().is_registered(kind))
-            .unwrap_or(false)
+        match kind {
+            RuntimeKind::Python | RuntimeKind::Go | RuntimeKind::Dart | RuntimeKind::Rust => {
+                self.bridge_provider.is_some()
+            }
+            RuntimeKind::Node | RuntimeKind::Bun | RuntimeKind::Deno => true,
+        }
     }
 
     pub fn exec(&self) -> &ExecService {

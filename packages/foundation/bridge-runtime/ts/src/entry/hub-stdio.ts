@@ -13,7 +13,12 @@
  * 不再各写一份 jsonl 序列化逻辑。生成物的 BusFrame 用 `kind` 判别、且无 handshake
  * 帧，与 1:1 握手语义不兼容，因此 1:1 路径仍用 `IncomingEnvelope`，但共享写出实现。
  *
- * 切换方式：`LANIA_BRIDGE_MODE=hub`（默认仍是 1:1 模式，保证零行为变化）。
+ * 切换方式：`LANIA_BRIDGE_MODE=hub`（Hub 端点启动开关；由 `HubBridgeProvider` 在 spawn
+ * Node 端点时注入，见 `lania-node-bridge/src/client.rs` `hub_mode_command` 与
+ * `lania-bridge-host/src/lib.rs` `attach_go/attach_dart/attach_rust_hub`）。
+ * 2026-12-20 A4 口径：该开关**只保留**为 Hub 端点启动开关与协议分派标记（`stdio.ts:29`），
+ * 不再存在「默认 1:1 兜底」语义；1:1 语言 bridge 登记已清零（`lania-host` 无
+ * `register_*_bridge` / `bridge(kind)`）。
  */
 import {
   EndpointRuntime,

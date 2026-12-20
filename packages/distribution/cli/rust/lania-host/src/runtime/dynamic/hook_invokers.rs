@@ -7,7 +7,6 @@ use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use lania_hooks::{HookInvokeOutcome, HookInvoker, HookKind};
 use lania_logger::{LogLevel, LoggerService};
-use lania_bridge_host::node_bridge::{BridgeEvent, BridgeEventMethod};
 use serde_json::{json, Value};
 
 use super::super::types::{BridgeHookInvoker, InlineHookInvoker};
@@ -40,46 +39,44 @@ impl HookInvoker for BridgeHookInvoker {
         }
         // 插件型 hook 调用统一走 `hooks.invoke`，
         // Rust 侧只提供宿主上下文与当前 hook 元信息，具体插件执行留给 bridge。
-        let exchange = self
-            .node_bridge
-            .call_async(self.node_bridge.request(
-                "hooks.invoke",
-                json!({
-                    "cwd": self.cwd,
-                    "source": source,
-                    "hook": hook_key,
-                    "plugin": self.plugin,
-                    "handler": self.handler,
-                    "kind": match kind {
-                        HookKind::Waterfall => "waterfall",
-                        HookKind::Parallel => "parallel",
-                    },
-                    "payload": payload,
-                }),
-            ))
-            .await?;
+        // Hub 单轨（A4）：`hooks.invoke` 经 provider 精确路由到 Node 端点，不再走 1:1。
+        let provider = self.bridge_provider.as_ref().ok_or_else(|| {
+            anyhow!(
+                "hub bridge provider is not attached; cannot invoke hooks.invoke (no 1:1 fallback)"
+            )
+        })?;
+        let request = self.node_bridge.request(
+            "hooks.invoke",
+            json!({
+                "cwd": self.cwd,
+                "source": source,
+                "hook": hook_key,
+                "plugin": self.plugin,
+                "handler": self.handler,
+                "kind": match kind {
+                    HookKind::Waterfall => "waterfall",
+                    HookKind::Parallel => "parallel",
+                },
+                "payload": payload,
+            }),
+        );
+        let exchange = provider
+            .call(&request.method, request.params)
+            .await
+            .map_err(|error| {
+                anyhow!(
+                    "hooks.invoke failed for {hook_key} -> {}: {error}",
+                    self.handler
+                )
+            })?;
 
         // bridge 侧产生的日志事件在这里回写到 host logger，
         // 这样动态 hook 的执行轨迹能够进入宿主日志体系。
         for event in &exchange.events {
-            log_bridge_hook_event(&self.logger, &self.handler, event);
+            log_bridge_hook_event(&self.logger, &self.handler, &event.method, &event.params);
         }
 
-        if let Some(error) = exchange.response.error {
-            return Err(anyhow!(
-                "hooks.invoke failed for {} -> {}: [{}] {}",
-                hook_key,
-                self.handler,
-                error.code,
-                error.message
-            ));
-        }
-
-        let payload = exchange
-            .response
-            .result
-            .as_ref()
-            .and_then(|value: &Value| value.get("payload").cloned());
+        let payload = exchange.result.get("payload").cloned();
         Ok(HookInvokeOutcome { payload })
     }
 }
@@ -99,59 +96,57 @@ impl HookInvoker for InlineHookInvoker {
         // inline hook 与插件 hook 的区别只在 bridge method 与目标标识不同：
         // - 插件 hook 使用 plugin + handler
         // - inline hook 使用内联 id
-        let exchange = self
-            .node_bridge
-            .call_async(self.node_bridge.request(
-                "hooks.invokeInline",
-                json!({
-                    "cwd": self.cwd,
-                    "source": source,
-                    "hook": hook_key,
-                    "id": self.inline_id,
-                    "kind": match kind {
-                        HookKind::Waterfall => "waterfall",
-                        HookKind::Parallel => "parallel",
-                    },
-                    "payload": payload,
-                }),
-            ))
-            .await?;
+        // Hub 单轨（A4）：经 provider 精确路由到 Node 端点，不再走 1:1。
+        let provider = self
+            .bridge_provider
+            .as_ref()
+            .ok_or_else(|| anyhow!("hub bridge provider is not attached; cannot invoke hooks.invokeInline (no 1:1 fallback)"))?;
+        let request = self.node_bridge.request(
+            "hooks.invokeInline",
+            json!({
+                "cwd": self.cwd,
+                "source": source,
+                "hook": hook_key,
+                "id": self.inline_id,
+                "kind": match kind {
+                    HookKind::Waterfall => "waterfall",
+                    HookKind::Parallel => "parallel",
+                },
+                "payload": payload,
+            }),
+        );
+        let exchange = provider
+            .call(&request.method, request.params)
+            .await
+            .map_err(|error| {
+                anyhow!(
+                    "hooks.invokeInline failed for {hook_key} -> {}: {error}",
+                    self.inline_id
+                )
+            })?;
 
         for event in &exchange.events {
-            log_bridge_hook_event(&self.logger, "inline", event);
+            log_bridge_hook_event(&self.logger, "inline", &event.method, &event.params);
         }
 
-        if let Some(error) = exchange.response.error {
-            return Err(anyhow!(
-                "hooks.invokeInline failed for {} -> {}: [{}] {}",
-                hook_key,
-                self.inline_id,
-                error.code,
-                error.message
-            ));
-        }
-
-        let payload = exchange
-            .response
-            .result
-            .as_ref()
-            .and_then(|value: &Value| value.get("payload").cloned());
+        let payload = exchange.result.get("payload").cloned();
         Ok(HookInvokeOutcome { payload })
     }
 }
 
 // 目前只把 bridge 的 `event.log` 映射回宿主日志；
 // 其他事件类型如果未来需要透传，可继续在这里扩展。
-fn log_bridge_hook_event(logger: &LoggerService, handler: &str, event: &BridgeEvent) {
-    if event.method == BridgeEventMethod::Log {
-        let level = match event.params["level"].as_str().unwrap_or("info") {
+// 参数是 Hub provider 的事件形态（`method` + `params`），不再依赖 1:1 `BridgeEvent`。
+fn log_bridge_hook_event(logger: &LoggerService, handler: &str, method: &str, params: &Value) {
+    if method == "event.log" {
+        let level = match params["level"].as_str().unwrap_or("info") {
             "trace" => LogLevel::Trace,
             "debug" => LogLevel::Debug,
             "warn" => LogLevel::Warn,
             "error" => LogLevel::Error,
             _ => LogLevel::Info,
         };
-        let message = event.params["message"]
+        let message = params["message"]
             .as_str()
             .unwrap_or("hook event")
             .to_string();

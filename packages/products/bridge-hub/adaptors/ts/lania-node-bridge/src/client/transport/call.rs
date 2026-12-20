@@ -169,11 +169,9 @@ impl NodeBridgeClient {
             // 尽力而为（best-effort）+ 超时：退出阶段最重要的是「尽快清场」，
             // 不能让一个不响应的 shutdown RPC 拖住整个进程。
             let shutdown_timeout = self.config.timeout.min(Duration::from_secs(2));
-            let _ = tokio::time::timeout(
-                shutdown_timeout,
-                self.call_async(self.shutdown_request()),
-            )
-            .await;
+            let _ =
+                tokio::time::timeout(shutdown_timeout, self.call_async(self.shutdown_request()))
+                    .await;
         }
 
         if let Ok(mut state) = self.state.lock() {

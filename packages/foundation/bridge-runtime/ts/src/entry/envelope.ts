@@ -3,8 +3,10 @@
  * 路径共同 import，决策 #12「协议逻辑不允许写两遍」）。
  *
  * 两套端点共享同一条 jsonl stdout 写链 `writeEnvelope`：
- * - 默认 1:1 模式写 `OutgoingEnvelope`（{ type, payload/requestId }）；
- * - `LANIA_BRIDGE_MODE=hub` 模式写 `@lania-cli-v2/bridge-protocol` 的 `BusFrame`。
+ * - 1:1 端点模式写 `OutgoingEnvelope`（{ type, payload/requestId }）；该模式仅由
+ *   独立语言 bridge 的入口脚本（`entry/stdio.ts`）与服务端 echo 契约测试使用；
+ * - `LANIA_BRIDGE_MODE=hub`（Hub 端点启动开关，由 `HubBridgeProvider` spawn Node 端点时注入）
+ *   模式写 `@lania-cli-v2/bridge-protocol` 的 `BusFrame`。
  *
  * 生成物的 BusFrame 用 `kind` 判别、且没有 handshake 帧，与 1:1 的握手语义不兼容，
  * 因此不强行把 1:1 帧换成 BusFrame；而是把「唯一的 envelope 类型 + 唯一的

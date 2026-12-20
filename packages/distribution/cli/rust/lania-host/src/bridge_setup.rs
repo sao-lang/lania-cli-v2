@@ -30,15 +30,16 @@ pub fn maybe_run_rust_bridge() -> Result<bool> {
     std::process::exit(code);
 }
 
-/// 统一装配命令二进制的桥接层：
-/// 1. best-effort 登记各语言 bridge 描述符（只记程序路径，不启动进程）；
-///    现仅作为「该语言是否可用」的能力标记（`has_bridge`）与 request 构造器来源，
-///    实际执行已全部走 Hub provider。
-/// 2. `load_bridge_provider()` 装配 Hub provider（真实 Node/Python 端点 + Go/Dart/Rust
+/// 统一装配命令二进制的桥接层（Hub 单轨，A4 清零后只剩 Hub provider 一件事）：
+/// 1. `load_bridge_provider()` 装配 Hub provider（真实 Node/Python 端点 + Go/Dart/Rust
 ///    惰性端点），并 `register_language` 让 Hub 不再是空的；
-/// 3. `host.attach_bridge(provider)` 注入 `bridge_slot`。
+/// 2. `host.attach_bridge(provider)` 注入 `bridge_slot`。
 ///
-/// `include_rust_bridge`：总包入口还登记 Rust bridge，命令子包不登记；保留该差异。
+/// 旧实现里的「1:1 语言 bridge 描述符登记」（`register_{python,go,dart,rust}_bridge`）
+/// 已删除：它们只服务 1:1 回落链路，Hub 单轨后无调用方。
+///
+/// `include_rust_bridge`：仍保留参数形状（命令 bin 调用方不变），决定是否 `register_language`
+/// 登记 opaque 的 rust 端点描述；不再有任何 1:1 登记差异。
 ///
 /// Hub provider 装配失败会向上返回 Err（由各 bin 的 `?` 传播），不再静默降级：
 /// Hub 是本框架唯一执行路径，装配失败必须让命令失败，不存在 1:1 回落。
@@ -47,23 +48,10 @@ pub async fn configure_command_bridges(
     cwd: &Path,
     include_rust_bridge: bool,
 ) -> Result<()> {
-    // 1) 语言 bridge 描述符 best-effort 登记（懒加载，不启动子进程）。
-    //    只用于能力可用性判断（has_bridge）与 request 构造；执行走 Hub provider。
-    let _ = host.register_python_bridge(cwd);
-    let _ = host.register_go_bridge(cwd);
-    let _ = host.register_dart_bridge(cwd);
-    if include_rust_bridge {
-        let _ = host.register_rust_bridge(cwd);
-    }
-
-    // 2)+3) Hub provider：装配真实 Node 端点（new() 内完成 announce 等待）→ 注入 bridge_slot。
-    // 失败不再静默吞掉：Hub 是本框架唯一桥接路径，装配失败必须让命令失败，
-    // 而不是回落 1:1（用户硬要求：不做兼容、不打补丁、不兜底）。
-    // 注入宿主 RPC handler：Node 经 Hub 反向调用 fs/git/exec 时复用 1:1 同一份实现。
+    let _ = cwd;
     let host_rpc_handler = host.host_rpc_handler();
-    let provider = lania_bridge_host::load_bridge_provider(host_rpc_handler).map_err(|err| {
-        anyhow::anyhow!("failed to initialize hub bridge provider: {err}")
-    })?;
+    let provider = lania_bridge_host::load_bridge_provider(host_rpc_handler)
+        .map_err(|err| anyhow::anyhow!("failed to initialize hub bridge provider: {err}"))?;
     for id in command_language_ids(include_rust_bridge) {
         let _ = provider.register_language(
             id,
@@ -91,30 +79,23 @@ fn command_language_ids(include_rust_bridge: bool) -> &'static [&'static str] {
 mod tests {
     use super::*;
 
+    /// 回归（A4）：`configure_command_bridges` 只装配 Hub provider，不再登记任何 1:1
+    /// 语言 bridge；`register_*_bridge` 已从 `HostRuntime` 删除，编译即证。
     #[tokio::test]
-    async fn configuring_attaches_bridge_slot_and_keeps_1to1_fallback() {
+    async fn configuring_attaches_only_the_hub_provider() {
         let cwd = std::env::temp_dir();
         let mut host = HostRuntime::new();
         assert!(host.bridge_provider().is_none(), "默认未注入");
 
-        configure_command_bridges(&mut host, &cwd, false).await.expect("configure bridges");
+        configure_command_bridges(&mut host, &cwd, false)
+            .await
+            .expect("configure bridges");
 
         assert!(
             host.bridge_provider().is_some(),
             "命令 bin 配置后 bridge_slot 不再是 None"
         );
-        // 1:1 回落链路仍保留：go / dart 为延迟登记，登记本身不启动进程。
-        assert!(host.has_runtime_bridge(crate::RuntimeKind::Go));
-        assert!(host.has_runtime_bridge(crate::RuntimeKind::Dart));
-    }
-
-    #[tokio::test]
-    async fn include_rust_bridge_flag_matches_total_package_behavior() {
-        let cwd = std::env::temp_dir();
-        let mut host = HostRuntime::new();
-        configure_command_bridges(&mut host, &cwd, true).await.expect("configure bridges");
-        assert!(host.bridge_provider().is_some());
-        // 总包历史上额外登记 lan-rs-bridge；命令子包不登记，保持回落差异。
-        assert!(host.has_runtime_bridge(crate::RuntimeKind::Rust));
+        // Hub provider 内嵌 Node 子进程；shutdown 必须能清理（S2/S6 清理路径）。
+        host.shutdown_async().await.expect("shutdown");
     }
 }

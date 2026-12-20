@@ -114,10 +114,7 @@ impl CommandHandler for LintCommandHandler {
 }
 
 /// JS 簇 lint 的 CLI -> bridge request 映射（原 lint 包 `build_request`）。
-pub(crate) fn build_request(
-    context: &CommandContext,
-    bridge: &RequestFactory,
-) -> BridgeRequest {
+pub(crate) fn build_request(context: &CommandContext, bridge: &RequestFactory) -> BridgeRequest {
     let requested_fix = context
         .argv
         .options
@@ -212,16 +209,14 @@ async fn run_runtime_bridge(
     if adaptors.is_empty() {
         return Ok(None);
     }
-    // 可能是延迟解析的 bridge（Go 首次使用会编译一次）；失败 ⇒ 回落。
-    let Ok(client) = ctx.bridge(kind) else {
-        return Ok(None);
-    };
+    // 请求对象只由 RequestFactory 构造（Hub 单轨：A4 清零后不再有按运行时的 1:1 客户端）。
+    let factory = ctx.request_factory();
     let bridge_label = runtime_bridge_label(kind);
     let mode = lint_mode(ctx.command());
 
     let mut results = Vec::new();
     for adaptor in adaptors {
-        let request = client.request(
+        let request = factory.request(
             format!("lint.{adaptor}"),
             serde_json::json!({
                 "cwd": cwd,
@@ -229,7 +224,7 @@ async fn run_runtime_bridge(
                 "fix": mode == "fix",
             }),
         );
-        match ctx.call_runtime_bridge(&client, request).await {
+        match ctx.call_runtime_bridge(request).await {
             Ok(exchange) => {
                 if let Some(result) = exchange.response.result {
                     results.push(result);
@@ -249,7 +244,7 @@ async fn run_runtime_bridge(
     emit_lint_report(ctx, &Some(payload.clone()), started.elapsed());
     let exit_code = payload["exitCode"].as_i64().unwrap_or(0) as i32;
     Ok(Some(ctx.complete_runtime_bridge(
-        client.request("lint.run", serde_json::json!({ "cwd": cwd })),
+        factory.request("lint.run", serde_json::json!({ "cwd": cwd })),
         runtime_lint_exchange(payload),
         exit_code,
     )))
@@ -518,7 +513,9 @@ fn emit_grouped_output(ctx: &CommandExecutionContext<'_>, result: &Option<Value>
         let errors = summary["errors"].as_u64().unwrap_or_default();
         let warnings = summary["warnings"].as_u64().unwrap_or_default();
         let files = summary["files"].as_u64().unwrap_or_default();
-        eprintln!("[{adaptor}] {errors} errors, {warnings} warnings, {files} files ({implementation})");
+        eprintln!(
+            "[{adaptor}] {errors} errors, {warnings} warnings, {files} files ({implementation})"
+        );
         if let Some(entries) = results_by_adaptor
             .and_then(|results| results.get(adaptor))
             .and_then(|result| result["files"].as_array())
@@ -594,12 +591,9 @@ mod tests {
             cwd: "/repo".into(),
             argv: lania_command::ParsedArgv {
                 args: Default::default(),
-                options: [(
-                    "linters".into(),
-                    json!("mypy,go-vet,dart-analyze,eslint"),
-                )]
-                .into_iter()
-                .collect(),
+                options: [("linters".into(), json!("mypy,go-vet,dart-analyze,eslint"))]
+                    .into_iter()
+                    .collect(),
             },
             handler_id: LINT_HANDLER_ID.into(),
             trace_id: "trace".into(),
@@ -686,7 +680,10 @@ mod tests {
             trace_id: "trace".into(),
         };
         assert_eq!(super::lint_mode(&make(LINT_FIX_HANDLER_ID, false)), "fix");
-        assert_eq!(super::lint_mode(&make(LINT_CHECK_HANDLER_ID, true)), "check");
+        assert_eq!(
+            super::lint_mode(&make(LINT_CHECK_HANDLER_ID, true)),
+            "check"
+        );
         assert_eq!(super::lint_mode(&make(LINT_HANDLER_ID, true)), "fix");
         assert_eq!(super::lint_mode(&make(LINT_HANDLER_ID, false)), "check");
     }

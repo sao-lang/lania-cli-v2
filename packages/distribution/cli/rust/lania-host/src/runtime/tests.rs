@@ -1,8 +1,13 @@
 use std::{
     fs,
-    process::Command,
     time::{SystemTime, UNIX_EPOCH},
 };
+
+// `Command` 与 `runtime::Host` 只在 `#[cfg(unix)]` 的动态命令测试里使用；`ENV_LOCK` 在
+// 所有平台都用到（只是 Windows 上测试被 cfg 掉时看起来未用）。保留 import 以免 unix
+// 构建（Linux/CI/容器）编译失败——这个缺失在 Windows 本地不可见，容器干净构建才暴露。
+#[cfg(unix)]
+use std::process::Command;
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -11,9 +16,10 @@ use serde_json::json;
 use crate::{
     execution::{CommandExecution, CommandExecutionContext, CommandHandler},
     plugin::{LifecyclePhase, Plugin, PluginKind, PluginMeta, PluginSetupContext},
-    runtime::Host,
     HostRuntime,
 };
+#[cfg(unix)]
+use crate::runtime::Host;
 
 // 说明：
 // - 这些测试里有少量用例会通过 `std::env::set_var/remove_var` 修改环境变量（例如 LANIA_PRODUCT_ROOT）。
@@ -627,64 +633,26 @@ async fn end_to_end_host_rpc_tools_work_through_real_node_bridge_process() {
     let _ = fs::remove_dir_all(root);
 }
 
+/// A4 回归：1:1 语言 bridge 注册表已清零 —— `HostRuntime` 不再提供 `bridge(kind)`
+/// / `register_runtime_bridge` / `has_runtime_bridge` / `register_*_bridge`（编译即证），
+/// 宿主侧的 node bridge 句柄只作请求工厂：
+/// - `request_factory()` 构造请求对象（纯数据，无进程）；
+/// - 误调 1:1 `call_async` 也不会 spawn 进程（`prefer_process_transport: false` → mock 回执）。
 #[test]
-fn runtime_bridge_registry_dispatches_to_an_external_program() {
-    let root = temp_dir("runtime-bridge");
-    let script = root.join("bridge.mjs");
-    fs::write(
-        &script,
-        r#"
-import readline from 'node:readline';
-const rl = readline.createInterface({ input: process.stdin });
-process.stdout.write(JSON.stringify({ type: 'handshake', payload: {
-  protocolVersion: '0.1.0', bridgeName: 'fake-go-bridge', methods: ['bridge.ping'],
-  events: [], heartbeatIntervalMs: 1000, maxPendingEvents: 8,
-  failureStrategy: 'reconnect'
-}}) + '\n');
-rl.on('line', (line) => {
-  const envelope = JSON.parse(line);
-  if (envelope.type !== 'request') return;
-  process.stdout.write(JSON.stringify({ type: 'response', payload: {
-    id: envelope.payload.id, result: { runtime: 'go' }, error: null } }) + '\n');
-});
-"#,
-    )
-    .expect("bridge script written");
-
+fn host_has_no_1to1_language_bridge_registry() {
     let host = HostRuntime::new();
-    // 未登记 → 明确报错，供上层回落（§5.3）。
-    assert!(!host.has_runtime_bridge(crate::RuntimeKind::Go));
-    assert!(host.bridge(crate::RuntimeKind::Go).is_err());
+    let request = host.request_factory().ping_request();
+    assert_eq!(request.method, "bridge.ping");
+    assert!(!host.node_bridge().using_process_transport());
 
-    host.register_runtime_bridge(
-        crate::RuntimeKind::Go,
-        crate::BridgeProgram::new(
-            "node",
-            vec![script.display().to_string()],
-            root.display().to_string(),
-        ),
-    )
-    .expect("registration succeeds");
-    assert!(host.has_runtime_bridge(crate::RuntimeKind::Go));
-
-    let client = host.bridge(crate::RuntimeKind::Go).expect("bridge starts");
-    let exchange = client.call(client.ping_request());
+    // 误调 1:1 路径：mock 回执，不拉起任何 node bridge 进程。
+    let exchange = host.node_bridge().call(request);
+    assert!(!host.node_bridge().using_process_transport());
     assert!(
         exchange.response.error.is_none(),
-        "{:?}",
+        "mock 回执不应是协议错误：{:?}",
         exchange.response.error
     );
-    assert_eq!(
-        exchange.response.result.as_ref().unwrap()["runtime"],
-        serde_json::json!("go")
-    );
-
-    // JS 簇永远走共享 node bridge，不受注册表影响。
-    assert!(host.bridge(crate::RuntimeKind::Deno).is_ok());
-    assert!(host.has_runtime_bridge(crate::RuntimeKind::Bun));
-
-    drop(host);
-    let _ = fs::remove_dir_all(root);
 }
 
 #[test]

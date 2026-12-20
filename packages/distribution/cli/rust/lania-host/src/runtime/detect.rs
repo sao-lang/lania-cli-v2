@@ -22,7 +22,9 @@ use std::path::Path;
 
 use lania_config::LanConfigSnapshot;
 
-use super::bridges::RuntimeKind;
+// `RuntimeKind` 原在 `runtime::bridges`（1:1 语言 bridge 注册表），该注册表已随
+// Hub 单轨清零（A4）删除；运行时判定是它现在的唯一存续用途。
+pub use super::runtime_kind::RuntimeKind;
 
 /// 特征文件 → 运行时，**数组顺序即优先级**。
 ///

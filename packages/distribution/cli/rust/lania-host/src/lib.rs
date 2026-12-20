@@ -32,7 +32,7 @@ pub use registry::{
     CommandHandlerRegistryImpl, CommandRegistry, CommandRegistryImpl, HandlerRegistry,
     PluginRegistry, PluginRegistryImpl,
 };
-pub use runtime::bridges::{BridgeProgram, BridgeRegistry, RuntimeKind};
+pub use runtime::RuntimeKind;
 pub use runtime::{
     decide_runtime, default_lint_tool, detect_project_runtime, detect_runtime, RuntimeDecision,
     FEATURE_PRIORITY,
@@ -48,5 +48,5 @@ pub use product_root::{
 // facade：host-core 的桥无关接缝由宿主统一重新导出（§5.1 A.5(6) 去环过渡）。
 pub use lania_host_core::{
     capability_not_linked, BridgeLaunchSpec, BridgeProvider, BridgeProviderEvent, BridgeSlot,
-    ConfigSource, NullConfigSource,
+    CallError, CallPolicy, ConfigSource, NullConfigSource,
 };
