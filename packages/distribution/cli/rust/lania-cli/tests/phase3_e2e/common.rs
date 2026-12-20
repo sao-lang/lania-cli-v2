@@ -180,6 +180,12 @@ pub(crate) fn run_program(
     command.env_remove("LANIA_PRODUCT_ROOT");
     command.env_remove("LANIA_NODE_BRIDGE_DIR");
     command.env_remove("LANIA_RUNTIME_MODE");
+    // 容器/CI 干净环境没有仓库 node_modules，运营方用 LANIA_TEST_NODE_BRIDGE_DIR
+    // 显式注入桥接目录（如容器内带依赖的 /src 副本）。剥离进程内测试态后恢复该
+    // 注入值；extra_env 里测试显式传入的值仍最后覆盖。
+    if let Ok(dir) = std::env::var("LANIA_TEST_NODE_BRIDGE_DIR") {
+        command.env("LANIA_NODE_BRIDGE_DIR", dir);
+    }
     if extra_env.iter().all(|(key, _)| *key != "HOME") {
         command.env("HOME", default_home_dir());
     }
