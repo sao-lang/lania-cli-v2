@@ -214,7 +214,7 @@ packages/
 │   │   └── npm/agent/                   # 可选独立 bin 分发
 │   └── bridge-hub/
 │       ├── protocol/                    # schema.json + gen.mjs（旧 bridge/protocol 迁入）
-│       ├── rust/lania-bridge-{protocol,bus,core,host}/   # host = 宿主侧集成（含 SharedBridgeRegistry 装配）
+│       ├── rust/lania-bridge-{protocol,bus,core,host}/   # host = 宿主侧集成（Hub 单轨装配；A4 后无 SharedBridgeRegistry）
 │       ├── adaptors/{ts,py,go,dart,rust}/   # 5 个内置端点 adaptor（原 lania-{node,py,go,dart,rs}-bridge 并入此处，bridge-layer §4）
 │       ├── ts/                          # TS 端点 adaptor（endpoint.ts，由 npm payload 引用）
 │       └── npm/bridge-hub/              # @lania-cli-v2/bridge-hub + 可选 lan-hub bin
@@ -1114,16 +1114,16 @@ async fn main() {
 > **命名澄清（先读这段，避免把 `lania-bridge-host` 误当成"另一个独立 bridge"）**
 >
 > - **`bridge-hub` 是产品 / 包名**（`packages/products/bridge-hub/`，npm `@lania-cli-v2/bridge-hub`）。它是**唯一内聚全部桥接能力的包**，包含 4 个 Rust crate（`lania-bridge-protocol` / `bus` / `core` / `host`）+ 5 个语言端点 adaptor（`adaptors/{ts,py,go,dart,rust}/`，即原 `lania-{node,py,go,dart,rs}-bridge` 整体并入）。
-> - **`lania-bridge-host` 不是独立于 bridge-hub 的 bridge**，它是 `bridge-hub/rust/` 下的**宿主侧集成 crate**（bridge-hub 自身的一部分）。职责：装配 Hub、持有 `SharedBridgeRegistry`、注册 5 个 adaptor、实现 `host-core` 定义的 `BridgeProvider` trait，对外暴露 `load_bridge_provider()`。
+> - **`lania-bridge-host` 不是独立于 bridge-hub 的 bridge**，它是 `bridge-hub/rust/` 下的**宿主侧集成 crate**（bridge-hub 自身的一部分）。职责：装配 Hub、注册 5 个 adaptor、实现 `host-core` 定义的 `BridgeProvider` trait，对外暴露 `load_bridge_provider()`。> 注（A4，2026-12-20）：早期设计中的 `SharedBridgeRegistry` 已随「移除 1:1 兜底」清零删除——宿主只经 `BridgeProvider`（Hub 单轨）访问桥接，不再持有任何 1:1 注册表。
 > - 所以命令二进制写 `lania-bridge-host` 依赖，准确含义是 **"依赖 bridge-hub 的宿主装配入口"**，而不是"依赖某个单独的语言 bridge"。桥接两端（宿主端与各语言端）都在 `bridge-hub` 包内；宿主只拿到 host 侧 crate，**永远不 import 任何具体语言 bridge crate**——这正是「5 个 bridge 内聚进 bridge-hub」的落地形态，与本决策不矛盾。
 >
-> | bridge-hub 子 crate             | 角色                                                                                                              |
-> | ------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-> | `lania-bridge-protocol`         | 帧协议 + 生成绑定（schema 唯一事实源）                                                                            |
-> | `lania-bridge-bus`              | Hub 本体 + `Channel` 抽象（端点寻址 / 广播）                                                                      |
-> | `lania-bridge-core`             | 共享核心：帧循环骨架、pending、错误码                                                                             |
-> | `lania-bridge-host`             | **宿主侧集成**：装配 Hub、`SharedBridgeRegistry`、注册 5 adaptor、实现 `BridgeProvider`、`load_bridge_provider()` |
-> | `adaptors/{ts,py,go,dart,rust}` | 5 个语言端点实现（数据面 / 端点侧，不是 crate 名）                                                                |
+> | bridge-hub 子 crate             | 角色                                                                                                                            |
+> | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+> | `lania-bridge-protocol`         | 帧协议 + 生成绑定（schema 唯一事实源）                                                                                          |
+> | `lania-bridge-bus`              | Hub 本体 + `Channel` 抽象（端点寻址 / 广播）                                                                                    |
+> | `lania-bridge-core`             | 共享核心：帧循环骨架、pending、错误码                                                                                           |
+> | `lania-bridge-host`             | **宿主侧集成**：装配 Hub、注册 5 adaptor、实现 `BridgeProvider`、`load_bridge_provider()`（A4 后不再有 `SharedBridgeRegistry`） |
+> | `adaptors/{ts,py,go,dart,rust}` | 5 个语言端点实现（数据面 / 端点侧，不是 crate 名）                                                                              |
 >
 > **"部署形态"只回答一个进程拓扑问题**：Hub 是**独立常驻进程**（core spawn 一个 daemon，命令经 socket/端口连它），还是**嵌在命令进程内**（命令二进制静态链接 `lania-bridge-host`，Hub 与命令同生共死）。本方案选后者，理由见下。
 

@@ -254,9 +254,29 @@ lan config apply [--package <pkg>] [--set <dotted.key>=<value>]...
 | `lan config packages [--json]`                     | 列出所有已安装子包声明的键、默认值与当前值                                                                                 |
 | `lan config apply [--package <pkg>] [--set ...]`   | 把全局偏好一键下发到所有**已安装且启用**的子包，只覆盖子包声明过的键（点分键与 camelCase 全局键有映射）                    |
 
-10 个命令子包（add / build / create / dev / env / git / lint / pi / release / tools）各自带 `config` 二级命令 `bare` / `get` / `set` / `init` / `doctor` / `sync`，`get` / `set` 支持 `--global` 切到全局作用域，均有中英双语文案；`config` 自身为管理面，故当前共 11 个命令。独立二进制 `lan-config packages` / `lan-config apply`（扫描 `~/.lania/config/*.json`）也可用，主路径仍是 `lan`。
+7 个命令子包（workspace / release / git / tools / env / pi / product，见 `known-commands.json`）各自带 `config` 二级命令 `bare` / `get` / `set` / `init` / `doctor` / `sync`，`get` / `set` 支持 `--global` 切到全局作用域，均有中英双语文案；`config` 与 `package` 是管理面，不是命令子包，故当前共 9 个顶层命令。独立二进制 `lan-config packages` / `lan-config apply`（扫描 `~/.lania/config/*.json`）也可用，主路径仍是 `lan`。
 
 详见 [配置字段参考](/reference/config) 与 [配置文件指南](/guide/configuration)。
+
+## package
+
+`lan package` 是命令子包安装/卸载/更新/启用/禁用的**唯一入口**（2026-12-20 收口）。总包形态下操作锚定在总包目录（`@lania-cli-v2/cli` 的 `node_modules`），原子形态（只装 core）回退到 core 自身目录；不会改动用户项目。
+
+```bash
+lan package list
+lan package install <cmd...|--all>
+lan package uninstall <cmd...|--all>
+lan package update <cmd...|--all>
+lan package enable <cmd>
+lan package disable <cmd>
+lan package ui [--snapshot]
+```
+
+- `--all` 遍历 `known-commands.json` 的 7 个命令子包（含 product）；也支持多目标 `<cmd...>`。失败不中断，末尾汇总失败清单。
+- `update` 读取 `npm view <pkg> version` 后显式安装该版本并校验 `package.json.version`；已是最新会明确提示，不再是 no-op。
+- `ui` 打开终端 TUI：列出 7 个子包的版本与状态（已安装 / 未安装 / 已禁用），按键 `i` 安装 / `u` 更新 / `x` 卸载，执行前需确认（Enter 确认 / Esc 取消）；`--snapshot` 输出无交互单帧文本（CI / 调试），对齐 `lan env ui --snapshot`。
+- `lan --help` 聚合展示子包版本与安装状态；未安装的子包给计数并指向 `lan package list`。
+- 子包自身**不做**任何包管理子命令（只保留业务命令与 `config`）。
 
 ## product
 

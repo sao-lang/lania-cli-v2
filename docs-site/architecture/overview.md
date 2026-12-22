@@ -97,7 +97,7 @@ Lania CLI 的核心设计是“Rust 宿主 + Node Bridge”的双运行时分层
 ## Node 侧模块
 
 - `packages/foundation/bridge-runtime/ts/src/`：Bridge 请求入口、插件注册表与切片装配
-  （1:1 / hub 双模式）。
+  （Hub 单轨：所有桥接请求经 Hub 路由到端点，无 1:1 回落）。
 - `packages/foundation/bridge-slices/*/ts/src/plugins/`：按能力拆分的切片——
   `compiler`（Vite/Webpack/Rollup）、`lint`（ESLint/Prettier/Stylelint/Textlint）、
   `template`（模板查询与渲染）、`dynamic-commands`（动态命令）、`product`（构建/打包/发布）、

@@ -6,19 +6,19 @@ Lania CLI 的命令可以按执行路径分为四类：Bridge 型、混合型、
 
 ## 命令地图
 
-| 命令      | 别名 | 类型           | 作用                                     |
-| --------- | ---- | -------------- | ---------------------------------------- |
-| `dev`     | `d`  | Bridge         | 启动项目开发流程（含 `product` 子命令）  |
-| `build`   | `b`  | Bridge         | 触发构建或 watch 构建                    |
-| `lint`    | `l`  | Bridge         | 执行 Lint 检查或修复                     |
-| `tools`   | —    | 混合           | 枚举命令、运行文件、查看文件             |
-| `create`  | `c`  | Workflow       | 从模板创建项目（含 `template` 二级命令） |
-| `add`     | `a`  | Workflow       | 向现有项目补充模板内容                   |
-| `release` | `r`  | Workflow       | 发布规划、执行、恢复与状态查询           |
-| `git`     | `gt` | Workflow       | Git 查询、分支/标签、暂存、提交与推送    |
-| `config`  | —    | 管理面         | 全局偏好、项目配置与跨包配置统一管理     |
-| `env`     | —    | 混合 / TUI     | 查看与管理多语言工具链版本               |
-| `pi`      | —    | Bridge / Agent | 编码 agent（交互 REPL 或一次性执行）     |
+顶层命令与 `lan --help` 聚合输出一致（7 个命令子包 + 2 个内建管理面）。`dev` / `build` / `lint` / `create` / `add` 是 **`lan workspace` 的二级命令**，不再是顶层命令。
+
+| 命令        | 类型              | 作用                                                     |
+| ----------- | ----------------- | -------------------------------------------------------- |
+| `workspace` | Bridge + Workflow | `lan workspace dev/build/lint/create/add` 项目开发工作流 |
+| `release`   | Workflow          | 发布规划、执行、恢复与状态查询                           |
+| `git`       | Workflow          | Git 查询、分支/标签、暂存、提交与推送                    |
+| `tools`     | 混合              | 枚举命令、运行文件、查看文件                             |
+| `env`       | 混合 / TUI        | 查看与管理多语言工具链版本                               |
+| `pi`        | Bridge / Agent    | 编码 agent（交互 REPL 或一次性执行）                     |
+| `product`   | Bridge            | 产品 CLI 工作流（dev/build/pack/publish 等）             |
+| `config`    | 管理面（内建）    | 全局偏好、项目配置与跨包配置统一管理                     |
+| `package`   | 管理面（内建）    | 命令子包安装/更新/卸载/启用/禁用（唯一入口，含 TUI）     |
 
 ## 四类执行路径
 
@@ -94,9 +94,9 @@ lan config set output.progress none
 
 ### 三层配置统一管理
 
-配置分三层：项目级 `lan.config.*`、全局偏好 `~/.lania/preferences.json`、包级偏好 `~/.lania/config/<pkg>.json`。`lan config` 是统一管理面（`config` 自身不是命令子包），`generate` 归档后共 11 个命令。
+配置分三层：项目级 `lan.config.*`、全局偏好 `~/.lania/preferences.json`、包级偏好 `~/.lania/config/<pkg>.json`。`lan config` 是统一管理面（`config` 自身不是命令子包）。当前顶层命令共 9 个：7 个命令子包（workspace / release / git / tools / env / pi / product）+ 管理面 `config` 与 `package`。
 
-10 个命令子包（add / build / create / dev / env / git / lint / pi / release / tools）各自带 `config` 二级命令 `bare` / `get` / `set` / `init` / `doctor` / `sync`，`get` / `set` 可用 `--global` 切到全局作用域，均有中英双语文案。包级键由各包 `configSchema` 声明：通用 `locale` / `output.mode` / `log.timestamps`，`env` 额外 `shim.host`。
+7 个命令子包各自带 `config` 二级命令 `bare` / `get` / `set` / `init` / `doctor` / `sync`，`get` / `set` 可用 `--global` 切到全局作用域，均有中英双语文案。包级键由各包 `configSchema` 声明：通用 `locale` / `output.mode` / `log.timestamps`，`env` 额外 `shim.host`。
 
 ```bash
 # 跨包读写、查看、一键下发

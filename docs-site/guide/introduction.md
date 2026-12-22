@@ -90,7 +90,7 @@ rust/crates/lania-cli
 
 由 Rust 插件注册，随 CLI 一起发布：
 
-共 11 个：`dev`、`build`、`lint`、`tools`、`create`、`add`、`template`、`release`、`git`、`config`、`product`。其中 `create` 内置 10 个模板，覆盖 Node.js / Python / Go / Rust / Dart 五种运行时。
+顶层命令共 9 个（7 个命令子包 + 2 个内建管理面）：`workspace`（含 `dev` / `build` / `lint` / `create` / `add` / `template` 二级命令）、`release`、`git`、`tools`、`env`、`pi`、`product`，以及管理面 `config` 与 `package`。其中 `create` 内置 10 个模板，覆盖 Node.js / Python / Go / Rust / Dart 五种运行时。
 
 ### 动态命令
 
